@@ -44,7 +44,6 @@ const (
 	RULE_TABLE               = "ACL_RULE"
 	ACL_TYPE                 = "type"
 	ACL_DESCRIPTION          = "policy_desc"
-	ACL_OPENCONFIG_SET_NAME  = "oc_set_name"
 	ACL_SERVICES             = "services"
 	SONIC_ACL_TYPE_L2        = "L2"
 	SONIC_ACL_TYPE_IPV4      = "L3"
@@ -55,6 +54,15 @@ const (
 	OPENCONFIG_ACL_TYPE_L2   = "ACL_L2"
 	OC_ACL_APP_MODULE_NAME   = "/openconfig-acl:acl"
 	OC_ACL_YANG_PATH_PREFIX  = "/device/acl"
+
+	// The acl-set name a client used is kept in ACL_SET_NAME, keyed by the
+	// ACL_TABLE key. It cannot be a field of ACL_TABLE: orchagent refuses to
+	// create a table that carries a field it does not know. Earlier builds kept
+	// it there as oc_set_name, so that field is removed whenever the table is
+	// written.
+	ACL_SET_NAME_TABLE     = "ACL_SET_NAME"
+	ACL_SET_NAME_FIELD     = "NAME"
+	ACL_LEGACY_OC_SET_NAME = "oc_set_name"
 
 	// Rule counters are published by the flex counter service in COUNTERS_DB.
 	// ACL_COUNTER_RULE_MAP maps "<acl table>:<rule>" to the counter object id,
@@ -279,9 +287,14 @@ type AclApp struct {
 	aclTs  *db.TableSpec
 	ruleTs *db.TableSpec
 	refTs  *db.TableSpec
+	nameTs *db.TableSpec
 
 	aclTableMap  map[string]db.Value
 	ruleTableMap map[string]map[string]db.Value
+
+	// OpenConfig acl-set names keyed by ACL_TABLE key. On a write these are
+	// the names the request carries; on a read they hold the ACL_SET_NAME rows.
+	aclSetNames map[string]string
 
 	// Port set references of the rules in the request, keyed by acl name and
 	// rule name. On a write these describe what the payload asked for; on a
@@ -306,7 +319,7 @@ func init() {
 		&appInfo{appType: reflect.TypeOf(AclApp{}),
 			ygotRootType:  reflect.TypeOf(ocbinds.OpenconfigAcl_Acl{}),
 			isNative:      false,
-			tablesToWatch: []*db.TableSpec{&db.TableSpec{Name: ACL_TABLE}, &db.TableSpec{Name: RULE_TABLE}, &db.TableSpec{Name: RULE_PORT_SET_TABLE}}})
+			tablesToWatch: []*db.TableSpec{&db.TableSpec{Name: ACL_TABLE}, &db.TableSpec{Name: RULE_TABLE}, &db.TableSpec{Name: RULE_PORT_SET_TABLE}, &db.TableSpec{Name: ACL_SET_NAME_TABLE}}})
 
 	if err != nil {
 		log.Fatal("Register ACL app module with App Interface failed with error=", err)
@@ -328,9 +341,11 @@ func (app *AclApp) initialize(data appData) {
 	app.aclTs = &db.TableSpec{Name: ACL_TABLE}
 	app.ruleTs = &db.TableSpec{Name: RULE_TABLE}
 	app.refTs = &db.TableSpec{Name: RULE_PORT_SET_TABLE}
+	app.nameTs = &db.TableSpec{Name: ACL_SET_NAME_TABLE}
 
 	app.aclTableMap = make(map[string]db.Value)
 	app.ruleTableMap = make(map[string]map[string]db.Value)
+	app.aclSetNames = make(map[string]string)
 	app.rulePortSetMap = make(map[string]map[string]*rulePortSetInfo)
 	app.rulePortSetRef = make(map[string]map[string]db.Value)
 	app.ruleIcmpv6CodeGroup = make(map[string]map[string]bool)
@@ -599,6 +614,9 @@ func (app *AclApp) processCommon(d *db.DB, opcode int) error {
 							if err != nil {
 								return err
 							}
+							if err = app.deleteAclSetName(d, aclKey); err != nil {
+								return err
+							}
 							err = d.DeleteEntry(app.aclTs, db.Key{Comp: []string{aclKey}})
 						} else if isAclEntriesSubtree {
 							if err = app.deleteAclPortSetRefs(d, aclKey); err != nil {
@@ -675,6 +693,9 @@ func (app *AclApp) processCommon(d *db.DB, opcode int) error {
 	if err == nil && (opcode == CREATE || opcode == REPLACE || opcode == UPDATE) {
 		err = app.syncRulePortSetRefs(d, opcode)
 	}
+	if err == nil && (opcode == CREATE || opcode == REPLACE || opcode == UPDATE) {
+		err = app.syncAclSetNames(d)
+	}
 
 	return err
 }
@@ -703,6 +724,10 @@ func (app *AclApp) processCommonToplevelPath(d *db.DB, acl *ocbinds.OpenconfigAc
 		if err != nil {
 			return err
 		}
+		err = d.DeleteTable(app.nameTs)
+		if err != nil {
+			return err
+		}
 		err = app.setAclDataInConfigDb(d, app.aclTableMap, true)
 		if err != nil {
 			return err
@@ -716,6 +741,10 @@ func (app *AclApp) processCommonToplevelPath(d *db.DB, acl *ocbinds.OpenconfigAc
 		err = app.setAclRuleDataInConfigDb(d, app.ruleTableMap, false)
 	case DELETE:
 		err = d.DeleteTable(app.refTs)
+		if err != nil {
+			return err
+		}
+		err = d.DeleteTable(app.nameTs)
 		if err != nil {
 			return err
 		}
@@ -789,6 +818,7 @@ func (app *AclApp) convertDBAclToInternal(dbCl *db.DB, aclkey db.Key) error {
 		}
 		if entry.IsPopulated() {
 			app.aclTableMap[aclkey.Get(0)] = entry
+			app.readAclSetName(dbCl, aclkey.Get(0), entry)
 			app.ruleTableMap[aclkey.Get(0)] = make(map[string]db.Value)
 			err = app.convertDBAclRulesToInternal(dbCl, aclkey.Get(0), -1, db.Key{})
 			if err != nil {
@@ -850,13 +880,13 @@ func (app *AclApp) convertInternalToOCAcl(aclName string, aclSets *ocbinds.Openc
 			var aclNameStr string
 			var aclType ocbinds.E_OpenconfigAcl_ACL_TYPE
 			if acldata.Get(ACL_TYPE) == SONIC_ACL_TYPE_IPV4 {
-				aclNameStr = ocAclSetNameFromTable(acldata, acln, SONIC_ACL_TYPE_IPV4)
+				aclNameStr = app.ocAclSetName(acln, SONIC_ACL_TYPE_IPV4)
 				aclType = ocbinds.OpenconfigAcl_ACL_TYPE_ACL_IPV4
 			} else if acldata.Get(ACL_TYPE) == SONIC_ACL_TYPE_IPV6 {
-				aclNameStr = ocAclSetNameFromTable(acldata, acln, SONIC_ACL_TYPE_IPV6)
+				aclNameStr = app.ocAclSetName(acln, SONIC_ACL_TYPE_IPV6)
 				aclType = ocbinds.OpenconfigAcl_ACL_TYPE_ACL_IPV6
 			} else if acldata.Get(ACL_TYPE) == SONIC_ACL_TYPE_L2 {
-				aclNameStr = ocAclSetNameFromTable(acldata, acln, SONIC_ACL_TYPE_L2)
+				aclNameStr = app.ocAclSetName(acln, SONIC_ACL_TYPE_L2)
 				aclType = ocbinds.OpenconfigAcl_ACL_TYPE_ACL_L2
 			} else if acldata.Get(ACL_TYPE) == SONIC_ACL_TYPE_CTRLPLANE {
 				// A control-plane (CTRLPLANE) table does not carry the OC type in
@@ -1213,6 +1243,7 @@ func (app *AclApp) getAllBindingsInfo(d *db.DB) error {
 		for i, _ := range aclKeys {
 			aclEntry, _ := d.GetEntry(app.aclTs, aclKeys[i])
 			app.aclTableMap[(aclKeys[i]).Get(0)] = aclEntry
+			app.readAclSetName(d, aclKeys[i].Get(0), aclEntry)
 		}
 	}
 	var interfaces []string
@@ -1314,6 +1345,7 @@ func (app *AclApp) findAndGetAclBindingInfoForInterfaceData(d *db.DB, intfId str
 		for i, _ := range aclKeys {
 			aclEntry, _ := d.GetEntry(app.aclTs, aclKeys[i])
 			app.aclTableMap[aclKeys[i].Get(0)] = aclEntry
+			app.readAclSetName(d, aclKeys[i].Get(0), aclEntry)
 		}
 	}
 
@@ -1331,7 +1363,7 @@ func (app *AclApp) findAndGetAclBindingInfoForInterfaceData(d *db.DB, intfId str
 		}
 
 		if contains(aclIntfs, intfId) && direction == aclData.Get("stage") {
-			ocSetName := ocAclSetNameFromTable(aclData, aclName, aclType)
+			ocSetName := app.ocAclSetName(aclName, aclType)
 			if direction == "INGRESS" {
 				if intfData.IngressAclSets != nil {
 					aclSetKey := ocbinds.OpenconfigAcl_Acl_Interfaces_Interface_IngressAclSets_IngressAclSet_Key{SetName: ocSetName, Type: aclOrigType}
@@ -1509,7 +1541,7 @@ func (app *AclApp) convertOCAclsToInternal() {
 					if aclSet.Config.Description != nil && len(*aclSet.Config.Description) > 0 {
 						app.aclTableMap[aclKey].Field[ACL_DESCRIPTION] = *aclSet.Config.Description
 					}
-					app.aclTableMap[aclKey].Field[ACL_OPENCONFIG_SET_NAME] = aclSetKey.Name
+					app.aclSetNames[aclKey] = aclSetKey.Name
 				}
 			}
 		}
@@ -1593,7 +1625,7 @@ func (app *AclApp) convertOCAclBindingsToInternal() {
 						if _, ok := app.aclTableMap[aclName]; !ok {
 							app.aclTableMap[aclName] = db.Value{Field: map[string]string{}}
 						}
-						app.aclTableMap[aclName].Field[ACL_OPENCONFIG_SET_NAME] = inAclKey.SetName
+						app.aclSetNames[aclName] = inAclKey.SetName
 						app.aclTableMap[aclName].Field["stage"] = "INGRESS"
 					}
 				}
@@ -1609,7 +1641,7 @@ func (app *AclApp) convertOCAclBindingsToInternal() {
 						if _, ok := app.aclTableMap[aclName]; !ok {
 							app.aclTableMap[aclName] = db.Value{Field: map[string]string{}}
 						}
-						app.aclTableMap[aclName].Field[ACL_OPENCONFIG_SET_NAME] = outAclKey.SetName
+						app.aclSetNames[aclName] = outAclKey.SetName
 						app.aclTableMap[aclName].Field["stage"] = "EGRESS"
 					}
 				}
@@ -2365,10 +2397,6 @@ func (app *AclApp) setAclDataInConfigDb(d *db.DB, aclData map[string]db.Value, c
 				if existingEntry.Get(ACL_DESCRIPTION) != payload.Field[ACL_DESCRIPTION] {
 					mod.Field[ACL_DESCRIPTION] = payload.Field[ACL_DESCRIPTION]
 				}
-				if ocName := payload.Get(ACL_OPENCONFIG_SET_NAME); len(ocName) > 0 &&
-					existingEntry.Get(ACL_OPENCONFIG_SET_NAME) != ocName {
-					mod.Field[ACL_OPENCONFIG_SET_NAME] = ocName
-				}
 				if mod.IsPopulated() {
 					err := d.ModEntry(app.aclTs, db.Key{Comp: []string{key}}, mod)
 					if err != nil {
@@ -2487,11 +2515,64 @@ func (app *AclApp) stripInterfaceAclBindings(d *db.DB, intfId, stage string, kee
 	return nil
 }
 
-func ocAclSetNameFromTable(aclData db.Value, sonicKey, sonicType string) string {
-	if name := aclData.Get(ACL_OPENCONFIG_SET_NAME); len(name) > 0 {
+// syncAclSetNames records the acl-set names of the request in ACL_SET_NAME, and
+// moves the oc_set_name field earlier builds left on the ACL_TABLE rows it
+// touches there. It runs once the ACL_TABLE rows are in the transaction.
+func (app *AclApp) syncAclSetNames(d *db.DB) error {
+	for aclKey := range app.aclTableMap {
+		entry, err := d.GetEntry(app.aclTs, asKey(aclKey))
+		if err != nil || !entry.IsPopulated() {
+			continue
+		}
+		existing, _ := d.GetEntry(app.nameTs, asKey(aclKey))
+		name, ok := app.aclSetNames[aclKey]
+
+		if legacy := entry.Get(ACL_LEGACY_OC_SET_NAME); len(legacy) > 0 {
+			if err := d.DeleteEntryFields(app.aclTs, asKey(aclKey), createEmptyDbValue(ACL_LEGACY_OC_SET_NAME)); err != nil {
+				return err
+			}
+			if !ok && !existing.Has(ACL_SET_NAME_FIELD) {
+				name, ok = legacy, true
+			}
+		}
+
+		if !ok || existing.Get(ACL_SET_NAME_FIELD) == name {
+			continue
+		}
+		if err := d.SetEntry(app.nameTs, asKey(aclKey), db.Value{Field: map[string]string{ACL_SET_NAME_FIELD: name}}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (app *AclApp) deleteAclSetName(d *db.DB, aclKey string) error {
+	if entry, err := d.GetEntry(app.nameTs, asKey(aclKey)); err != nil || !entry.IsPopulated() {
+		return nil
+	}
+	return d.DeleteEntry(app.nameTs, asKey(aclKey))
+}
+
+// readAclSetName loads the acl-set name of ACL_TABLE row aclEntry. A row no
+// write has touched since an earlier build may still carry it as oc_set_name.
+func (app *AclApp) readAclSetName(d *db.DB, aclKey string, aclEntry db.Value) {
+	name := aclEntry.Get(ACL_LEGACY_OC_SET_NAME)
+	if entry, err := d.GetEntry(app.nameTs, asKey(aclKey)); err == nil && entry.Has(ACL_SET_NAME_FIELD) {
+		name = entry.Get(ACL_SET_NAME_FIELD)
+	}
+	if len(name) > 0 {
+		app.aclSetNames[aclKey] = name
+	}
+}
+
+// ocAclSetName returns the acl-set name of an ACL_TABLE row. A table that was
+// not written over OpenConfig has no ACL_SET_NAME row, and is named after its
+// key with the type suffix removed.
+func (app *AclApp) ocAclSetName(aclKey, sonicType string) string {
+	if name := app.aclSetNames[aclKey]; len(name) > 0 {
 		return name
 	}
-	name, _ := getAclKeysFromStrKey(sonicKey, sonicType)
+	name, _ := getAclKeysFromStrKey(aclKey, sonicType)
 	return name
 }
 
@@ -2502,9 +2583,6 @@ func (app *AclApp) setAclBindDataInConfigDb(d *db.DB, aclData map[string]db.Valu
 		dbAcl, err := d.GetEntry(app.aclTs, db.Key{Comp: []string{aclKey}})
 		if err != nil {
 			return err
-		}
-		if ocName := aclInfo.Get(ACL_OPENCONFIG_SET_NAME); len(ocName) > 0 {
-			dbAcl.Set(ACL_OPENCONFIG_SET_NAME, ocName)
 		}
 		if REPLACE == opcode {
 			dbAcl.SetList("ports", aclInfo.GetList("ports"))
