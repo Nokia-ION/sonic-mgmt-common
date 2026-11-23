@@ -54,9 +54,11 @@ module sonic-acl {
 
 				leaf oc_set_name {
 					description
-						"OpenConfig acl-set name as configured over gNMI. SONiC
-						ACL_TABLE keys normalize spaces and dashes; this leaf
-						preserves the client-visible set name for read-back.";
+						"No longer written. Earlier builds kept the OpenConfig
+						acl-set name here, but orchagent refuses to create a
+						table carrying a field it does not know. The name is now
+						kept in ACL_SET_NAME; the leaf remains so the management
+						layer can remove it from rows written by those builds.";
 					type string {
 						length 1..255 {
 							error-app-tag oc-set-name-invalid-length;
@@ -444,6 +446,42 @@ module sonic-acl {
 						match.";
 					type leafref {
 						path "../../../ACL_PORT_SET/ACL_PORT_SET_LIST/name";
+					}
+				}
+			}
+		}
+
+		container ACL_SET_NAME {
+
+			description
+				"OpenConfig acl-set names of ACL tables, one entry per table
+				written over OpenConfig.
+
+				An ACL_TABLE key has the dashes and spaces of the acl-set name
+				replaced, so the name cannot be recovered from the key. It
+				cannot be kept on the ACL_TABLE itself either: orchagent
+				refuses to create a table that carries a field it does not
+				know. It is kept here so a read reports the name the client
+				used. The management layer owns this table.";
+
+			list ACL_SET_NAME_LIST {
+				key "aclname";
+
+				leaf aclname {
+					type string {
+						pattern '[a-zA-Z0-9]{1}([-a-zA-Z0-9_]{1,63})' {
+							error-app-tag aclname-invalid;
+						}
+					}
+				}
+
+				leaf NAME {
+					description
+						"acl-set name as the client wrote it.";
+					type string {
+						length 1..255 {
+							error-app-tag acl-set-name-invalid-length;
+						}
 					}
 				}
 			}

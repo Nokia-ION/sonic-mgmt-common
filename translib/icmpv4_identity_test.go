@@ -3,8 +3,6 @@ package translib
 import (
 	"encoding/json"
 	"testing"
-
-	"github.com/Azure/sonic-mgmt-common/translib/db"
 )
 
 func TestNormalizeIcmpv4IdentityPayload_leafType(t *testing.T) {
@@ -42,9 +40,12 @@ func TestNormalizeIcmpv4IdentityPayload_nestedConfig(t *testing.T) {
 	}
 }
 
-func TestOcAclSetNameFromTable(t *testing.T) {
-	entry := db.Value{Field: map[string]string{ACL_OPENCONFIG_SET_NAME: "ACL-NAMED-V4"}}
-	if got := ocAclSetNameFromTable(entry, "ACL_NAMED_V4_ACL_IPV4", SONIC_ACL_TYPE_IPV4); got != "ACL-NAMED-V4" {
+func TestOcAclSetName(t *testing.T) {
+	app := &AclApp{aclSetNames: map[string]string{"ACL_NAMED_V4_ACL_IPV4": "ACL-NAMED-V4"}}
+	if got := app.ocAclSetName("ACL_NAMED_V4_ACL_IPV4", SONIC_ACL_TYPE_IPV4); got != "ACL-NAMED-V4" {
+		t.Fatalf("got %q", got)
+	}
+	if got := app.ocAclSetName("CLI_ACL_ACL_IPV4", SONIC_ACL_TYPE_IPV4); got != "CLI_ACL" {
 		t.Fatalf("got %q", got)
 	}
 }

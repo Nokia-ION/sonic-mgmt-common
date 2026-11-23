@@ -502,6 +502,77 @@ func Test_AclApp_ReplaceIngressBindingList(t *testing.T) {
 	t.Run("Get_Named_Set_Name", processGetRequest(listUrl, `{"openconfig-acl:ingress-acl-set":[{"config":{"set-name":"ACL-NAMED-V4","type":"openconfig-acl:ACL_IPV4"},"set-name":"ACL-NAMED-V4","state":{"set-name":"ACL-NAMED-V4","type":"openconfig-acl:ACL_IPV4"},"type":"openconfig-acl:ACL_IPV4"}]}`, false))
 }
 
+// Test_AclApp_SetNameKeptOffAclTable checks that the acl-set name a client used
+// is kept in ACL_SET_NAME and never on ACL_TABLE, where orchagent rejects the
+// whole table over a field it does not know.
+func Test_AclApp_SetNameKeptOffAclTable(t *testing.T) {
+	aclUrl := "/openconfig-acl:acl/acl-sets/acl-set[name=ACL-REPRO-IPV4][type=ACL_IPV4]"
+	intfUrl := "/openconfig-acl:acl/interfaces/interface[id=Ethernet4]"
+	aclKey := "ACL_REPRO_IPV4_ACL_IPV4"
+	aclJson := `{"acl-set":[{"name":"ACL-REPRO-IPV4","type":"ACL_IPV4","config":{"name":"ACL-REPRO-IPV4","type":"ACL_IPV4"},` +
+		`"acl-entries":{"acl-entry":[{"sequence-id":10,"config":{"sequence-id":10},"ipv4":{"config":{"protocol":6}},"actions":{"config":{"forwarding-action":"DROP"}}}]}}]}`
+	bindJson := `{"interface":[{"id":"Ethernet4","config":{"id":"Ethernet4"},"interface-ref":{"config":{"interface":"Ethernet4"}},` +
+		`"ingress-acl-sets":{"ingress-acl-set":[{"set-name":"ACL-REPRO-IPV4","type":"ACL_IPV4","config":{"set-name":"ACL-REPRO-IPV4","type":"ACL_IPV4"}}]}}]}`
+
+	t.Run("Replace_Acl_Set", processSetRequest(aclUrl, aclJson, "PUT", false))
+	t.Run("Replace_Binding", processSetRequest(intfUrl, bindJson, "PUT", false))
+	t.Run("Verify_Bound", verifyAclTablePorts(aclKey, "Ethernet4", true))
+	t.Run("Verify_No_Oc_Set_Name", verifyConfigDbField(ACL_TABLE, aclKey, ACL_LEGACY_OC_SET_NAME, ""))
+	t.Run("Verify_Set_Name_Row", verifyConfigDbField(ACL_SET_NAME_TABLE, aclKey, ACL_SET_NAME_FIELD, "ACL-REPRO-IPV4"))
+	t.Run("Get_Set_Name", processGetRequest(intfUrl+"/ingress-acl-sets", `{"openconfig-acl:ingress-acl-set":[{"config":{"set-name":"ACL-REPRO-IPV4","type":"openconfig-acl:ACL_IPV4"},"set-name":"ACL-REPRO-IPV4","state":{"set-name":"ACL-REPRO-IPV4","type":"openconfig-acl:ACL_IPV4"},"type":"openconfig-acl:ACL_IPV4"}]}`, false))
+	t.Run("Unbind", processDeleteRequest(intfUrl))
+	t.Run("Delete_Acl", processDeleteRequest(aclUrl))
+	t.Run("Verify_Set_Name_Row_Gone", verifyConfigDbField(ACL_SET_NAME_TABLE, aclKey, ACL_SET_NAME_FIELD, ""))
+}
+
+// Test_AclApp_LegacyOcSetNameMoved checks that the oc_set_name an earlier build
+// left on an ACL table is still read, and that a write which does not name the
+// set itself, such as a new rule, moves it to ACL_SET_NAME.
+func Test_AclApp_LegacyOcSetNameMoved(t *testing.T) {
+	aclUrl := "/openconfig-acl:acl/acl-sets/acl-set[name=LEGACY-V4][type=ACL_IPV4]"
+	ruleUrl := aclUrl + "/acl-entries/acl-entry[sequence-id=1]"
+	aclKey := "LEGACY_V4_ACL_IPV4"
+	legacy := db.Value{Field: map[string]string{ACL_TYPE: SONIC_ACL_TYPE_IPV4, ACL_LEGACY_OC_SET_NAME: "LEGACY-V4"}}
+
+	d := getConfigDb()
+	if d == nil {
+		t.Fatal("Failed to connect to config Db")
+	}
+	defer d.DeleteDB()
+	if err := d.CreateEntry(&db.TableSpec{Name: ACL_TABLE}, asKey(aclKey), legacy); err != nil {
+		t.Fatalf("Failed to seed %s|%s; err=%v", ACL_TABLE, aclKey, err)
+	}
+
+	t.Run("Read_Legacy_Name", func(t *testing.T) {
+		app := &AclApp{nameTs: &db.TableSpec{Name: ACL_SET_NAME_TABLE}, aclSetNames: map[string]string{}}
+		app.readAclSetName(d, aclKey, legacy)
+		if got := app.ocAclSetName(aclKey, SONIC_ACL_TYPE_IPV4); got != "LEGACY-V4" {
+			t.Errorf("got %q, want %q", got, "LEGACY-V4")
+		}
+	})
+	t.Run("Create_Rule", processSetRequest(ruleUrl, requestOneRulePostJson, "POST", false))
+	t.Run("Verify_No_Oc_Set_Name", verifyConfigDbField(ACL_TABLE, aclKey, ACL_LEGACY_OC_SET_NAME, ""))
+	t.Run("Verify_Set_Name_Row", verifyConfigDbField(ACL_SET_NAME_TABLE, aclKey, ACL_SET_NAME_FIELD, "LEGACY-V4"))
+	t.Run("Delete_Acl", processDeleteRequest(aclUrl))
+}
+
+// verifyConfigDbField checks one field of a CONFIG_DB row. An empty want means
+// the field, or the whole row, must be absent.
+func verifyConfigDbField(table, key, field, want string) func(*testing.T) {
+	return func(t *testing.T) {
+		d := getConfigDb()
+		if d == nil {
+			t.Fatal("Failed to connect to config Db")
+		}
+		defer d.DeleteDB()
+
+		entry, _ := d.GetEntry(&db.TableSpec{Name: table}, asKey(key))
+		if got := entry.Get(field); got != want {
+			t.Errorf("%s|%s %s = %q, want %q", table, key, field, got, want)
+		}
+	}
+}
+
 func Test_AclApp_IcmpMatch(t *testing.T) {
 	aclUrl := "/openconfig-acl:acl/acl-sets/acl-set[name=MyACL8][type=ACL_IPV4]"
 	ruleUrl := aclUrl + "/acl-entries/acl-entry[sequence-id=8]"
@@ -708,6 +779,10 @@ func clearAclDataFromDb() error {
 	}
 	if err = d.DeleteTable(&aclTable); err != nil {
 		err = errors.New("Failed to delete Acl Table")
+		return err
+	}
+	if err = d.DeleteTable(&db.TableSpec{Name: ACL_SET_NAME_TABLE}); err != nil {
+		err = errors.New("Failed to delete Acl Set Name Table")
 		return err
 	}
 	return err
