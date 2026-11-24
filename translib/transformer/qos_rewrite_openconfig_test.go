@@ -143,11 +143,12 @@ func Test_qos_rewrite_set_traffic_class(t *testing.T) {
 	t.Run("Set rewriting classifier", processSetRequest(qosRwClassifiersUrl, url_body_json, "PATCH", false, nil))
 	time.Sleep(1 * time.Second)
 
-	// The table type declares every action a classifier can need whether this
-	// one uses it or not, because a table keeps the type it was created with.
+	// The table type declares every match and action a classifier can need
+	// whether this one uses it or not, because a table keeps the type it was
+	// created with.
 	expected_map := map[string]interface{}{"ACL_TABLE_TYPE": map[string]interface{}{
 		"QOS_POLICER_V4": map[string]interface{}{
-			"MATCHES@":     "IP_TYPE,IP_PROTOCOL,L4_DST_PORT",
+			"MATCHES@":     qosAclMatchesV4,
 			"ACTIONS@":     qosAclActions,
 			"BIND_POINTS@": "PORT",
 		}}}

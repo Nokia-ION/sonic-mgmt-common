@@ -73,6 +73,18 @@ const (
 	 */
 	qosAclTableActions = "PACKET_ACTION,POLICER_ACTION,SET_TC,SET_DSCP,COUNTER"
 
+	/*
+	 * Every match a classifier term can produce, for the same reason: a table
+	 * keeps the matches its type had when the table was created. Every
+	 * classifier of a family shares one table type, so widening it as terms
+	 * come and go leaves a rule using a later match refused by its table, and
+	 * the traffic goes unclassified while the request reports success.
+	 */
+	qosAclTableMatchesV4 = "IP_TYPE,IP_PROTOCOL,DSCP,ETHER_TYPE,SRC_IP,DST_IP," +
+		"L4_SRC_PORT,L4_DST_PORT,L4_SRC_PORT_RANGE,L4_DST_PORT_RANGE,TCP_FLAGS"
+	qosAclTableMatchesV6 = "IP_TYPE,IP_PROTOCOL,DSCP,ETHER_TYPE,SRC_IPV6,DST_IPV6," +
+		"L4_SRC_PORT,L4_DST_PORT,L4_SRC_PORT_RANGE,L4_DST_PORT_RANGE,TCP_FLAGS"
+
 	// Term ids count down from this base so that a numerically lower term id
 	// is matched first, which is the order the OpenConfig term list implies.
 	qosAclPrioBase = 60000
@@ -145,6 +157,13 @@ func qosAclTableType(family string) string {
 		return qosAclTableTypeV6
 	}
 	return qosAclTableTypeV4
+}
+
+func qosAclTableMatches(family string) string {
+	if family == "ipv6" {
+		return qosAclTableMatchesV6
+	}
+	return qosAclTableMatchesV4
 }
 
 // qosClassifierFamily reports ipv4 or ipv6 for a classifier, preferring the
@@ -610,14 +629,13 @@ func qosClassifierToAcl(inParams XfmrParams, name string,
 	// The policer may already be known from an earlier scheduler-policy write.
 	policer := qosPolicerForClassifier(inParams, name)
 
-	allMatches := []string{}
 	ruleEntries := make(map[string]db.Value)
 
 	for termId, term := range cls.Terms.Term {
 		if !qosTermIsAclRule(term) {
 			continue
 		}
-		ruleVal, matches, err := qosAclRuleFields(termId, term, family,
+		ruleVal, _, err := qosAclRuleFields(termId, term, family,
 			qosAclRuleInDb(inParams, name, termId))
 		if err != nil {
 			return err
@@ -629,31 +647,10 @@ func qosClassifierToAcl(inParams XfmrParams, name string,
 			ruleVal.Field["POLICER_ACTION"] = policer
 		}
 		ruleEntries[name+"|"+qosAclRuleName(termId)] = ruleVal
-
-		for _, m := range matches {
-			allMatches = qosAppendUnique(allMatches, m)
-		}
 	}
 
 	if len(ruleEntries) == 0 {
 		return nil
-	}
-
-	/*
-	 * Every classifier of the same family shares one table type, so fold in the
-	 * matches it already declares. Replacing the list would strip a match that
-	 * another classifier's rule still uses, and aclorch builds its SAI match
-	 * field list from this leaf-list.
-	 */
-	if inParams.d != nil {
-		if entry, err := inParams.d.GetEntry(&db.TableSpec{Name: qosAclTableTypeTbl},
-			db.Key{Comp: []string{tableType}}); err == nil {
-			for _, m := range strings.Split(entry.Field["MATCHES@"], ",") {
-				if m = strings.TrimSpace(m); m != "" {
-					allMatches = qosAppendUnique(allMatches, m)
-				}
-			}
-		}
 	}
 
 	// A replace has to drop the rules of terms the request no longer carries,
@@ -663,7 +660,7 @@ func qosClassifierToAcl(inParams XfmrParams, name string,
 	}
 
 	typeVal := db.Value{Field: make(map[string]string)}
-	typeVal.Field["MATCHES@"] = strings.Join(allMatches, ",")
+	typeVal.Field["MATCHES@"] = qosAclTableMatches(family)
 	typeVal.Field["ACTIONS@"] = qosAclTableActions
 	typeVal.Field["BIND_POINTS@"] = "PORT"
 	qosMergeTable(resMap, qosAclTableTypeTbl, map[string]db.Value{tableType: typeVal})
