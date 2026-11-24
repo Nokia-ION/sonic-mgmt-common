@@ -60,6 +60,7 @@ sonic-dhcpv4-relay.yang
 sonic-portchannel.yang
 openconfig-qos.yang
 openconfig-qos-annot.yang
+sonic-qos-ext.yang
 openconfig-spanning-tree.yang
 openconfig-spanning-tree-types.yang
 openconfig-spanning-tree-annot.yang

@@ -11,6 +11,12 @@ module sonic-qos-umf-classifier {
     description
         "SONIC QOS_UMF_CLASSIFIER";
 
+    revision 2026-11-24 {
+        description
+        "Record the terms of a classifier held in DOT1P_TO_TC_MAP, and the
+        ethernet classifier type.";
+    }
+
     revision 2026-09-28 {
         description
         "Add QOS_UMF_CLASSIFIER_TERM, the terms of a DSCP classifier.";
@@ -36,6 +42,7 @@ module sonic-qos-umf-classifier {
                     type enumeration {
                         enum ipv4;
                         enum ipv6;
+                        enum ethernet;
                     }
                 }
             }
@@ -45,9 +52,10 @@ module sonic-qos-umf-classifier {
             list QOS_UMF_CLASSIFIER_TERM_LIST {
                 key "name id";
                 description
-                  "Terms of a classifier held in DSCP_TO_TC_MAP. The map keeps
-                  only DSCP to traffic class pairs; this records which term
-                  named which DSCP values, and through which leaf.";
+                  "Terms of a classifier held in DSCP_TO_TC_MAP or
+                  DOT1P_TO_TC_MAP. The maps keep only value to traffic class
+                  pairs; this records which term named which DSCP or PCP
+                  values, and through which leaf.";
 
                 leaf name {
                     type string;
@@ -66,6 +74,12 @@ module sonic-qos-umf-classifier {
                 leaf-list dscp_set {
                     type uint8 {
                         range "0..63";
+                    }
+                }
+
+                leaf pcp {
+                    type uint8 {
+                        range "0..7";
                     }
                 }
             }

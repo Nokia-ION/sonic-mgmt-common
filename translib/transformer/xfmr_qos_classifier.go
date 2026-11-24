@@ -38,6 +38,16 @@ var Subscribe_qos_dscp_classifier_xfmr SubTreeXfmrSubscribe = func(inParams Xfmr
 				dbDataMap: RedisDbSubscribeMap{db.ConfigDB: {qosAclTableTbl: {name: {}}}},
 			}, nil
 		}
+		// A PCP classifier has a map once a term assigns a forwarding group.
+		if d := inParams.dbs[db.ConfigDB]; qosDot1pClassifierInDb(d, name) {
+			tbl := qosUmfClassifier
+			if _, err := d.GetEntry(&db.TableSpec{Name: qosDot1pMapTbl}, db.Key{Comp: []string{name}}); err == nil {
+				tbl = qosDot1pMapTbl
+			}
+			return XfmrSubscOutParams{
+				dbDataMap: RedisDbSubscribeMap{db.ConfigDB: {tbl: {name: {}}}},
+			}, nil
+		}
 	}
 	return Subscribe_qos_map_xfmr(inParams, "DSCP_TO_TC_MAP")
 }
@@ -55,13 +65,22 @@ var YangToDb_qos_dscp_classifier_xfmr SubTreeXfmrYangToDb = func(inParams XfmrPa
 		 */
 		delPathInfo := NewPathInfo(inParams.uri)
 		name := delPathInfo.Var("name")
+		if name != "" && qosDot1pClassifierInDb(inParams.d, name) {
+			return qosDot1pClassifierDelete(inParams, name, delPathInfo.Var("id"))
+		}
 		if name != "" && qosClassifierIsPolicing(inParams, name) {
 			return qosClassifierAclDelete(inParams, name, delPathInfo.Var("id"))
 		}
 		if termId := delPathInfo.Var("id"); name != "" && termId != "" {
 			return qosDscpClassifierTermDelete(inParams, name, termId)
 		}
-		return qosDscpClassifierDelete(inParams, name)
+		res_map, err := qosDscpClassifierDelete(inParams, name)
+		if err == nil && name == "" {
+			for _, cls := range qosDot1pClassifiersInDb(inParams.d) {
+				qosDot1pClassifierRemove(inParams.d, cls, res_map, false)
+			}
+		}
+		return res_map, err
 	}
 
 	res_map := make(map[string]map[string]db.Value)
@@ -91,6 +110,12 @@ var YangToDb_qos_dscp_classifier_xfmr SubTreeXfmrYangToDb = func(inParams XfmrPa
 	if inParams.d == nil {
 		log.V(lvl.ERROR).Info("unable to get configDB")
 		return res_map, tlerr.InternalError{Format: "Database not available"}
+	}
+
+	// A classifier matching on PCP is a DOT1P_TO_TC_MAP; see xfmr_qos_dot1p_classifier.go.
+	if qosClassifierIsDot1p(inParams, name) {
+		err := qosDot1pClassifierWrite(inParams, name, keyid, qosObj.Classifiers.Classifier[name], res_map)
+		return res_map, err
 	}
 
 	/*
@@ -718,6 +743,12 @@ var DbToYang_qos_dscp_classifier_xfmr SubTreeXfmrDbToYang = func(inParams XfmrPa
 	}
 	map_added += acl_added
 
+	dot1p_added, err := qosFillDot1pClassifiers(inParams, qosObj.Classifiers, name)
+	if err != nil {
+		return err
+	}
+	map_added += dot1p_added
+
 	if name != "" && map_added == 0 {
 		log.V(lvl.ERROR).Infof("Resource not found: %v", name)
 		return tlerr.NotFoundError{Format: "Resource not found"}
@@ -818,6 +849,7 @@ func YangToDb_classifier_intf_qos_map_xfmr(inParams XfmrParams) (map[string]map[
 
 	var mapv4_name string
 	var mapv6_name string
+	var dot1pName string
 	aclNames := []string{}
 
 	map_type := "DSCP_TO_TC_MAP"
@@ -852,6 +884,12 @@ func YangToDb_classifier_intf_qos_map_xfmr(inParams XfmrParams) (map[string]map[
 					}
 				}
 				aclNames = append(aclNames, clsName)
+				continue
+			}
+
+			// A PCP classifier is a DOT1P_TO_TC_MAP, which holds for any list key.
+			if qosClassifierIsDot1p(inParams, clsName) {
+				dot1pName = clsName
 				continue
 			}
 
@@ -920,13 +958,37 @@ func YangToDb_classifier_intf_qos_map_xfmr(inParams XfmrParams) (map[string]map[
 		}
 
 		/*
-		 * Having unbound an ACL, leave PORT_QOS_MAP alone unless the interface
-		 * really carries a map, rather than clearing one the operator never
-		 * configured. A map that is there is reported under this same list key
-		 * and so is part of what the delete addresses.
+		 * A PCP classifier is reported under one list key, so only a delete
+		 * of that key or of the whole list unbinds it.
 		 */
-		if mapv4_name == "" && mapv6_name == "" && len(aclNames) > 0 &&
-			!qosIntfHasDscpMap(inParams, if_name, attr_name) {
+		if qosIntfHasDscpMap(inParams, if_name, qosDot1pIntfField) {
+			bound := ""
+			if entry, err := inParams.d.GetEntry(&db.TableSpec{Name: port_qos_map_table},
+				db.Key{Comp: []string{if_name}}); err == nil {
+				bound = entry.Field[qosDot1pIntfField]
+			}
+			keyType := pathInfo.Var("type")
+			reported := "IPV4"
+			if qosDot1pIntfKeyType(inParams.d, bound) == qosIntfClsIPv6 {
+				reported = "IPV6"
+			}
+			if keyType == "" || keyType == reported {
+				portQosTbl[if_name].Field[qosDot1pIntfField] = ""
+			}
+		}
+
+		/*
+		 * Having unbound an ACL or a PCP map, leave the DSCP map alone unless
+		 * the interface really carries one, rather than clearing one the
+		 * operator never configured. A map that is there is reported under
+		 * this same list key and so is part of what the delete addresses.
+		 */
+		hasDscp := qosIntfHasDscpMap(inParams, if_name, attr_name)
+		unbound := len(aclNames) > 0 || len(portQosTbl[if_name].Field) > 0
+		if mapv4_name == "" && mapv6_name == "" && unbound && !hasDscp {
+			if len(portQosTbl[if_name].Field) > 0 {
+				res_map[port_qos_map_table] = portQosTbl
+			}
 			return res_map, nil
 		}
 		portQosTbl[if_name].Field[attr_name] = ""
@@ -936,13 +998,18 @@ func YangToDb_classifier_intf_qos_map_xfmr(inParams XfmrParams) (map[string]map[
 
 	bindAcl(aclNames)
 
+	if dot1pName != "" {
+		portQosTbl[if_name].Field[qosDot1pIntfField] = dot1pName
+		res_map[port_qos_map_table] = portQosTbl
+	}
+
 	map_name := mapv4_name
 	if map_name == "" {
 		map_name = mapv6_name
 	}
 
 	if map_name == "" {
-		if len(aclNames) > 0 {
+		if len(aclNames) > 0 || dot1pName != "" {
 			return res_map, nil
 		}
 		log.V(lvl.ERROR).Info("map name is missing")
@@ -1039,6 +1106,9 @@ var DbToYang_classifier_intf_qos_map_xfmr SubTreeXfmrDbToYang = func(inParams Xf
 	filled := map[qosIntfClsType]bool{}
 
 	if err := fill_intf_dscp_classifiers(inParams, intfObj, if_name, wantType, filled); err != nil {
+		return err
+	}
+	if err := fill_intf_dot1p_classifier(inParams, intfObj, if_name, wantType, filled); err != nil {
 		return err
 	}
 	if err := fill_intf_acl_classifiers(inParams, intfObj, if_name, wantType, filled); err != nil {

@@ -1,0 +1,69 @@
+module sonic-qos-ext {
+
+    yang-version "1";
+
+    namespace "http://github.com/sonic-net/sonic-buildimage/yang/sonic-qos-ext";
+
+    prefix "sonic-qos-ext";
+
+    import openconfig-qos {
+        prefix oc-qos;
+    }
+
+    organization
+      "SONiC";
+
+    contact
+      "https://github.com/sonic-net/sonic-buildimage";
+
+    description
+      "SONiC augmentation of openconfig-qos.
+
+      The OpenConfig classifier can match an IP packet on its DSCP but offers
+      no match on the 802.1p priority code point of a VLAN tagged frame; the
+      only 802.1p leaf in the model is the set-dot1p remark action. This
+      module adds that match, so that a classifier can steer tagged frames to
+      a forwarding group by their PCP.
+
+      A classifier whose terms match on pcp is realised as a SONiC
+      DOT1P_TO_TC_MAP, one entry per term, and binding it to an interface
+      input sets the interface's dot1p_to_tc_map. A pcp term therefore takes
+      no other condition and no remark action: the map assigns a traffic
+      class from the PCP and nothing else.";
+
+    revision 2026-11-24 {
+        description
+          "Initial revision.";
+    }
+
+    grouping qos-classifier-l2-pcp-config {
+        description
+          "802.1p match of a classifier term.";
+
+        leaf pcp {
+            type uint8 {
+                range "0..7";
+            }
+            description
+              "802.1p priority code point the frame's outer VLAN tag carries.";
+        }
+    }
+
+    augment "/oc-qos:qos/oc-qos:classifiers/oc-qos:classifier/" +
+            "oc-qos:terms/oc-qos:term/oc-qos:conditions/oc-qos:l2/" +
+            "oc-qos:config" {
+        description
+          "802.1p match of a classifier term.";
+
+        uses qos-classifier-l2-pcp-config;
+    }
+
+    augment "/oc-qos:qos/oc-qos:classifiers/oc-qos:classifier/" +
+            "oc-qos:terms/oc-qos:term/oc-qos:conditions/oc-qos:l2/" +
+            "oc-qos:state" {
+        description
+          "802.1p match of a classifier term.";
+
+        uses qos-classifier-l2-pcp-config;
+    }
+}
