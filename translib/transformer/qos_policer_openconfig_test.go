@@ -59,6 +59,13 @@ const (
 	// action added to the type later would never reach the tables already
 	// standing. Mirrors qosAclTableActions in xfmr_qos_policer.go.
 	qosAclActions = "PACKET_ACTION,POLICER_ACTION,SET_TC,SET_DSCP,COUNTER"
+
+	// The MATCHES every classifier table type of a family declares, for the
+	// same reason. Mirrors qosAclTableMatchesV4/V6 in xfmr_qos_policer.go.
+	qosAclMatchesV4 = "IP_TYPE,IP_PROTOCOL,DSCP,ETHER_TYPE,SRC_IP,DST_IP," +
+		"L4_SRC_PORT,L4_DST_PORT,L4_SRC_PORT_RANGE,L4_DST_PORT_RANGE,TCP_FLAGS"
+	qosAclMatchesV6 = "IP_TYPE,IP_PROTOCOL,DSCP,ETHER_TYPE,SRC_IPV6,DST_IPV6," +
+		"L4_SRC_PORT,L4_DST_PORT,L4_SRC_PORT_RANGE,L4_DST_PORT_RANGE,TCP_FLAGS"
 )
 
 // qosPolBindUrl is the ingress scheduler-policy binding of one interface.
@@ -114,7 +121,7 @@ func Test_qos_policer_classifier_ipv4(t *testing.T) {
 	// COUNTER even though nothing asked for it, else aclorch strands the rule.
 	expected_map := map[string]interface{}{"ACL_TABLE_TYPE": map[string]interface{}{
 		"QOS_POLICER_V4": map[string]interface{}{
-			"MATCHES@":     "IP_TYPE,IP_PROTOCOL,L4_DST_PORT,TCP_FLAGS",
+			"MATCHES@":     qosAclMatchesV4,
 			"ACTIONS@":     qosAclActions,
 			"BIND_POINTS@": "PORT",
 		}}}
@@ -181,7 +188,7 @@ func Test_qos_policer_classifier_ipv6(t *testing.T) {
 
 	expected_map := map[string]interface{}{"ACL_TABLE_TYPE": map[string]interface{}{
 		"QOS_POLICER_V6": map[string]interface{}{
-			"MATCHES@":     "IP_TYPE,SRC_IPV6,DST_IPV6,IP_PROTOCOL",
+			"MATCHES@":     qosAclMatchesV6,
 			"ACTIONS@":     qosAclActions,
 			"BIND_POINTS@": "PORT",
 		}}}
@@ -242,7 +249,7 @@ func Test_qos_policer_classifier_port_range_and_dscp(t *testing.T) {
 
 	expected_map = map[string]interface{}{"ACL_TABLE_TYPE": map[string]interface{}{
 		"QOS_POLICER_V4": map[string]interface{}{
-			"MATCHES@":     "IP_TYPE,SRC_IP,DSCP,L4_SRC_PORT,L4_DST_PORT_RANGE",
+			"MATCHES@":     qosAclMatchesV4,
 			"ACTIONS@":     qosAclActions,
 			"BIND_POINTS@": "PORT",
 		}}}
@@ -1170,9 +1177,10 @@ func Test_qos_policer_policy_delete_keeps_foreign_policer(t *testing.T) {
 }
 
 // Test_qos_policer_table_type_matches_merged checks that a second classifier of
-// the same family adds to the shared table type rather than replacing it.
-// aclorch builds its SAI match field list from this leaf-list, so dropping a
-// match another classifier's rule uses would break that rule.
+// the same family leaves the shared table type declaring every match, keeping
+// the ones an earlier write declared. aclorch builds its SAI match field list
+// from this leaf-list, so dropping a match another classifier's rule uses
+// would break that rule.
 func Test_qos_policer_table_type_matches_merged(t *testing.T) {
 	const second = "CLS_UT_SECOND"
 	cleanuptbl := qosPolCleanupTbl(qosPolClsV4)
@@ -1199,10 +1207,11 @@ func Test_qos_policer_table_type_matches_merged(t *testing.T) {
 	time.Sleep(1 * time.Second)
 
 	// Translib merges a leaf-list on update, so the matches already declared
-	// keep their place and the new one lands at the end.
+	// keep their place and the rest land at the end.
 	expected_map := map[string]interface{}{"ACL_TABLE_TYPE": map[string]interface{}{
 		"QOS_POLICER_V4": map[string]interface{}{
-			"MATCHES@":     "IP_TYPE,IP_PROTOCOL,L4_DST_PORT,SRC_IP",
+			"MATCHES@": "IP_TYPE,IP_PROTOCOL,L4_DST_PORT,DSCP,ETHER_TYPE,SRC_IP,DST_IP," +
+				"L4_SRC_PORT,L4_SRC_PORT_RANGE,L4_DST_PORT_RANGE,TCP_FLAGS",
 			"ACTIONS@":     qosAclActions,
 			"BIND_POINTS@": "PORT",
 		}}}
