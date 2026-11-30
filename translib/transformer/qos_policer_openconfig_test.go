@@ -66,6 +66,11 @@ const (
 		"L4_SRC_PORT,L4_DST_PORT,L4_SRC_PORT_RANGE,L4_DST_PORT_RANGE,TCP_FLAGS"
 	qosAclMatchesV6 = "IP_TYPE,IP_PROTOCOL,DSCP,ETHER_TYPE,SRC_IPV6,DST_IPV6," +
 		"L4_SRC_PORT,L4_DST_PORT,L4_SRC_PORT_RANGE,L4_DST_PORT_RANGE,TCP_FLAGS"
+
+	// The bind points every classifier table type declares, so a classifier
+	// binds to an Ethernet interface, a PortChannel or an IRB VLAN. Mirrors
+	// qosAclTableBindPoints in xfmr_qos_policer.go.
+	qosAclBindPoints = "PORT,PORTCHANNEL,VLAN"
 )
 
 // qosPolBindUrl is the ingress scheduler-policy binding of one interface.
@@ -123,7 +128,7 @@ func Test_qos_policer_classifier_ipv4(t *testing.T) {
 		"QOS_POLICER_V4": map[string]interface{}{
 			"MATCHES@":     qosAclMatchesV4,
 			"ACTIONS@":     qosAclActions,
-			"BIND_POINTS@": "PORT",
+			"BIND_POINTS@": qosAclBindPoints,
 		}}}
 	t.Run("Verify ACL_TABLE_TYPE", verifyDbResult(rclient, "ACL_TABLE_TYPE|QOS_POLICER_V4", expected_map, false))
 
@@ -190,7 +195,7 @@ func Test_qos_policer_classifier_ipv6(t *testing.T) {
 		"QOS_POLICER_V6": map[string]interface{}{
 			"MATCHES@":     qosAclMatchesV6,
 			"ACTIONS@":     qosAclActions,
-			"BIND_POINTS@": "PORT",
+			"BIND_POINTS@": qosAclBindPoints,
 		}}}
 	t.Run("Verify v6 ACL_TABLE_TYPE", verifyDbResult(rclient, "ACL_TABLE_TYPE|QOS_POLICER_V6", expected_map, false))
 
@@ -251,7 +256,7 @@ func Test_qos_policer_classifier_port_range_and_dscp(t *testing.T) {
 		"QOS_POLICER_V4": map[string]interface{}{
 			"MATCHES@":     qosAclMatchesV4,
 			"ACTIONS@":     qosAclActions,
-			"BIND_POINTS@": "PORT",
+			"BIND_POINTS@": qosAclBindPoints,
 		}}}
 	t.Run("Verify range ACL_TABLE_TYPE", verifyDbResult(rclient, "ACL_TABLE_TYPE|QOS_POLICER_V4", expected_map, false))
 
@@ -1213,7 +1218,7 @@ func Test_qos_policer_table_type_matches_merged(t *testing.T) {
 			"MATCHES@": "IP_TYPE,IP_PROTOCOL,L4_DST_PORT,DSCP,ETHER_TYPE,SRC_IP,DST_IP," +
 				"L4_SRC_PORT,L4_SRC_PORT_RANGE,L4_DST_PORT_RANGE,TCP_FLAGS",
 			"ACTIONS@":     qosAclActions,
-			"BIND_POINTS@": "PORT",
+			"BIND_POINTS@": qosAclBindPoints,
 		}}}
 	t.Run("Verify MATCHES merged", verifyDbResult(rclient, "ACL_TABLE_TYPE|QOS_POLICER_V4", expected_map, false))
 

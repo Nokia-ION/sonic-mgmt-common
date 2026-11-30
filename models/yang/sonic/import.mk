@@ -65,5 +65,7 @@ SONICYANG_IMPORTS += sonic-syslog.yang
 # after those imports are synced into build/yang/sonic.
 #
 SONIC_YANG_DEFERRED_NAMES += sonic-port-qos-map.yang sonic-queue.yang
+# Binds ACL tables to PortChannels and VLANs from the imported sonic-portchannel and sonic-vlan.
+SONIC_YANG_DEFERRED_NAMES += sonic-acl.yang
 # Augments imported sonic-syslog with STATE_DB TLS apply-state leaves.
 SONIC_YANG_DEFERRED_NAMES += sonic-syslog-state.yang
