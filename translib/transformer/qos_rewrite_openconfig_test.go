@@ -150,7 +150,7 @@ func Test_qos_rewrite_set_traffic_class(t *testing.T) {
 		"QOS_POLICER_V4": map[string]interface{}{
 			"MATCHES@":     qosAclMatchesV4,
 			"ACTIONS@":     qosAclActions,
-			"BIND_POINTS@": "PORT",
+			"BIND_POINTS@": qosAclBindPoints,
 		}}}
 	t.Run("Verify ACL_TABLE_TYPE", verifyDbResult(rclient, "ACL_TABLE_TYPE|QOS_POLICER_V4", expected_map, false))
 

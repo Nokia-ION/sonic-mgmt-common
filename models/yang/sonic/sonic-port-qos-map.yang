@@ -15,9 +15,9 @@ module sonic-port-qos-map {
         prefix prtc;
     }
 
-    //import sonic-vlan {
-    //    prefix svlan;
-    //}
+    import sonic-vlan {
+        prefix svlan;
+    }
 
     import sonic-tc-priority-group-map {
         prefix tpg;
@@ -89,9 +89,9 @@ module sonic-port-qos-map {
                         type leafref {
                             path "/prtc:sonic-portchannel/prtc:PORTCHANNEL/prtc:PORTCHANNEL_LIST/prtc:name";
                         }
-                        //type leafref {
-                        //    path "/svlan:sonic-vlan/svlan:VLAN/svlan:VLAN_LIST/svlan:name";
-                        //}
+                        type leafref {
+                            path "/svlan:sonic-vlan/svlan:VLAN/svlan:VLAN_LIST/svlan:name";
+                        }
                         //type leafref {
                         //    path "/sint:sonic-interface/sint:VLAN_SUB_INTERFACE/sint:VLAN_SUB_INTERFACE_LIST/sint:id";
                         //}
@@ -115,9 +115,11 @@ module sonic-port-qos-map {
 
                 leaf tc_to_queue_map {
                     must "(starts-with(current()/../ifname, 'Eth')) or "+
+                         "(starts-with(current()/../ifname, 'Po')) or "+
+                         "(starts-with(current()/../ifname, 'Vlan')) or "+
                          "(starts-with(current()/../ifname, 'CPU'))"
                     {
-                        error-message "TC to Queue Map is allowed on Ethernet interface only";
+                        error-message "TC to Queue Map is allowed on Ethernet/PortChannel/Vlan/CPU interface only";
                         error-app-tag invalid-tc-q-map-ifname;
                     }
                     type leafref {
@@ -197,9 +199,10 @@ module sonic-port-qos-map {
 
                 leaf dot1p_to_tc_map {
                     must "(starts-with(current()/../ifname, 'Eth')) or "+
-                         "(starts-with(current()/../ifname, 'Po'))"
+                         "(starts-with(current()/../ifname, 'Po')) or "+
+                         "(starts-with(current()/../ifname, 'Vlan'))"
                     {
-                        error-message "DOT1P to TC Map is allowed on Ethernet/PortChannel interface only";
+                        error-message "DOT1P to TC Map is allowed on Ethernet/PortChannel/Vlan interface only";
                         error-app-tag invalid-dot1p-tc-map-ifname;
                     }
                     type leafref {

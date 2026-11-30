@@ -85,6 +85,13 @@ const (
 	qosAclTableMatchesV6 = "IP_TYPE,IP_PROTOCOL,DSCP,ETHER_TYPE,SRC_IPV6,DST_IPV6," +
 		"L4_SRC_PORT,L4_DST_PORT,L4_SRC_PORT_RANGE,L4_DST_PORT_RANGE,TCP_FLAGS"
 
+	/*
+	 * A classifier binds to an Ethernet interface, a PortChannel or the VLAN of
+	 * an IRB interface, so the table type takes all three for the same reason
+	 * as the matches: a table keeps the bind points its type had when created.
+	 */
+	qosAclTableBindPoints = "PORT,PORTCHANNEL,VLAN"
+
 	// Term ids count down from this base so that a numerically lower term id
 	// is matched first, which is the order the OpenConfig term list implies.
 	qosAclPrioBase = 60000
@@ -662,7 +669,7 @@ func qosClassifierToAcl(inParams XfmrParams, name string,
 	typeVal := db.Value{Field: make(map[string]string)}
 	typeVal.Field["MATCHES@"] = qosAclTableMatches(family)
 	typeVal.Field["ACTIONS@"] = qosAclTableActions
-	typeVal.Field["BIND_POINTS@"] = "PORT"
+	typeVal.Field["BIND_POINTS@"] = qosAclTableBindPoints
 	qosMergeTable(resMap, qosAclTableTypeTbl, map[string]db.Value{tableType: typeVal})
 
 	tblVal := db.Value{Field: make(map[string]string)}

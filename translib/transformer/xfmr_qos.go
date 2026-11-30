@@ -437,14 +437,20 @@ func validateQosIntf(confd *db.DB, dbs [db.MaxDB]*db.DB, intfName string) error 
 		d = dbs[db.ConfigDB]
 	}
 	if d != nil {
-		entry, err := d.GetEntry(&db.TableSpec{Name: "PORT"}, db.Key{Comp: []string{intfName}})
-		if err != nil || !entry.IsPopulated() {
-			entry, err := d.GetEntry(&db.TableSpec{Name: "PORTCHANNEL"}, db.Key{Comp: []string{intfName}})
-			if err != nil || !entry.IsPopulated() {
-				errStr := "Interface %v is not available; err: %w"
-				log.V(tlerr.ErrorSeverity(err)).Infof(errStr, intfName, err)
-				return tlerr.InvalidArgsError{Format: errStr, Args: []interface{}{intfName, err}}
+		var err error
+		found := false
+		for _, tbl := range []string{"PORT", "PORTCHANNEL", "VLAN"} {
+			var entry db.Value
+			entry, err = d.GetEntry(&db.TableSpec{Name: tbl}, db.Key{Comp: []string{intfName}})
+			if err == nil && entry.IsPopulated() {
+				found = true
+				break
 			}
+		}
+		if !found {
+			errStr := "Interface %v is not available; err: %w"
+			log.V(tlerr.ErrorSeverity(err)).Infof(errStr, intfName, err)
+			return tlerr.InvalidArgsError{Format: errStr, Args: []interface{}{intfName, err}}
 		}
 	}
 	log.V(lvl.DEBUG).Infof(" validateQosIntf - intfName %v success ", intfName)
@@ -990,6 +996,11 @@ var YangToDb_qos_get_one_intf_all_q_xfmr SubTreeXfmrYangToDb = func(inParams Xfm
 		return resMap, nil
 	}
 
+	// A VLAN has no egress queues; IRB traffic leaves through the member ports.
+	if strings.HasPrefix(ifName, VLAN) {
+		return resMap, tlerr.NotSupportedError{Format: "Egress QoS is not supported on VLAN interface " + ifName}
+	}
+
 	// Apply queue-management-profile to egress interface queue
 	queueTblMap, err := applyQueueManagementProfileToEgressInterfaceQueue(inParams, ifName, intfObj)
 	if err == nil {
@@ -1488,6 +1499,8 @@ var qos_intf_table_xfmr TableXfmrFunc = func(inParams XfmrParams) ([]string, err
 		tblList = []string{"CPU_PORT"}
 	case strings.HasPrefix(ifName, PORTCHANNEL):
 		tblList = []string{PORTCHANNEL_TN}
+	case strings.HasPrefix(ifName, VLAN):
+		tblList = []string{VLAN_TN}
 	case ifName == "*" || ifName == "":
 		tblList = []string{PORT_TN, "CPU_PORT", PORTCHANNEL_TN}
 		return tblList, nil
@@ -1553,8 +1566,8 @@ func qos_interface_post_xfmr(inParams XfmrParams, retDbDataMap map[string]map[st
 	}
 	if _, ok := (*inParams.dbDataMap)[db.ConfigDB][qos_port_tbl][ifName]; ok {
 		retDbDataMap[qos_port_tbl][ifName] = db.Value{Field: make(map[string]string)}
-	} else if strings.HasPrefix(ifName, "PortChannel") {
-		log.V(lvl.DEBUG).Infof("qos_post_xfmr - Update PortChannel to delete, ifName %v", ifName)
+	} else if strings.HasPrefix(ifName, PORTCHANNEL) || strings.HasPrefix(ifName, VLAN) {
+		log.V(lvl.DEBUG).Infof("qos_post_xfmr - Update PortChannel or Vlan to delete, ifName %v", ifName)
 		entry, err := inParams.d.GetEntry(&db.TableSpec{Name: qos_port_tbl}, db.Key{Comp: []string{ifName}})
 		if err != nil || entry.IsPopulated() {
 			if _, ok := retDbDataMap[qos_port_tbl]; !ok {
