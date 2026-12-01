@@ -525,3 +525,66 @@ func validateEditErr(exp cvl.CVLRetCode, data ...cmn.CVLEditConfigData) func(*te
 		verifyValidateEditConfig(t, data, CVLErrorInfo{ErrCode: exp})
 	}
 }
+
+// A union takes the first member type its value matches, so a value matching
+// a patterned string member is that literal and needs no instance of the
+// leafref target, even when the target type would also accept it.
+func TestValidateEditConfig_Create_Union_String_Literal_Default_Vrf_Positive(t *testing.T) {
+	setupTestData(t, map[string]interface{}{})
+
+	cfgData := []cmn.CVLEditConfigData{
+		cmn.CVLEditConfigData{
+			cmn.VALIDATE_ALL,
+			cmn.OP_CREATE,
+			"BGP_GLOBALS|default", // the "default" literal, no VRF|default row
+			map[string]string{
+				"local_asn": "65501",
+			},
+			false,
+		},
+	}
+
+	verifyValidateEditConfig(t, cfgData, Success)
+}
+
+func TestValidateEditConfig_Create_Union_String_Literal_All_Ports_Positive(t *testing.T) {
+	setupTestData(t, map[string]interface{}{})
+
+	cfgData := []cmn.CVLEditConfigData{
+		cmn.CVLEditConfigData{
+			cmn.VALIDATE_ALL,
+			cmn.OP_CREATE,
+			"SFLOW_SESSION|all", // the "all" literal, no PORT|all row
+			map[string]string{
+				"admin_state": "up",
+			},
+			false,
+		},
+	}
+
+	verifyValidateEditConfig(t, cfgData, Success)
+}
+
+func TestValidateEditConfig_Create_Union_Leafref_Beside_String_Literal_Non_Existing_Negative(t *testing.T) {
+	setupTestData(t, map[string]interface{}{})
+
+	cfgData := []cmn.CVLEditConfigData{
+		cmn.CVLEditConfigData{
+			cmn.VALIDATE_ALL,
+			cmn.OP_CREATE,
+			"BGP_GLOBALS|Vrf1", // matches no literal, so it refers to VRF|Vrf1
+			map[string]string{
+				"local_asn": "65501",
+			},
+			false,
+		},
+	}
+
+	verifyValidateEditConfig(t, cfgData, CVLErrorInfo{
+		ErrCode:          cvl.CVL_SEMANTIC_DEPENDENT_DATA_MISSING,
+		TableName:        "BGP_GLOBALS",
+		Keys:             []string{"Vrf1"},
+		ConstraintErrMsg: "No instance found for 'Vrf1'",
+		ErrAppTag:        "instance-required",
+	})
+}
