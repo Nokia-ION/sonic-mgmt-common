@@ -32,6 +32,17 @@ SONICYANG_IMPORTS += sonic-storm-control.yang
 # and tech-support-cleanup augments. Imports sonic-types, already listed.
 SONICYANG_IMPORTS += sonic-auto_techsupport.yang
 
+# QoS tables that only translib writes. config reload validates a saved
+# config_db.json against sonic-yang-models and refuses a table it has no model
+# for, so their models live there alone. sonic-port-qos-map, deferred below,
+# imports the TC to DOT1P and TC to unicast and multicast queue maps.
+SONICYANG_IMPORTS += sonic-qos-fwd-group.yang
+SONICYANG_IMPORTS += sonic-qos-umf-classifier.yang
+SONICYANG_IMPORTS += sonic-qos-umf-scheduler.yang
+SONICYANG_IMPORTS += sonic-qos-umf-wred-profile.yang
+SONICYANG_IMPORTS += sonic-tc-dot1p-map.yang
+SONICYANG_IMPORTS += sonic-tc-uc-mc-queue-map.yang
+
 # BGP global OC mapping uses CONFIG_DB:BGP_GLOBALS|<vrf>.
 # Import BGP and routing-policy SONiC YANGs so CVL schema contains
 # table/key metadata for all mapped OC paths.
