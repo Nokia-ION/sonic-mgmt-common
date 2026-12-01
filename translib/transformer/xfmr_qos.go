@@ -977,6 +977,9 @@ var YangToDb_qos_get_one_intf_all_q_xfmr SubTreeXfmrYangToDb = func(inParams Xfm
 		if queueTblMap := qosEgressSchedPolicyDelete(inParams, ifName); len(queueTblMap) > 0 {
 			resMap[qosQueueTbl] = queueTblMap
 		}
+		if portTblMap := qosEgressPortShaperDelete(inParams, ifName); len(portTblMap) > 0 {
+			resMap[qosPortQosTbl] = portTblMap
+		}
 		return resMap, nil
 	}
 

@@ -37,6 +37,10 @@ package transformer_test
 // the scheduler name landing on that interface's QUEUE rows, which is what
 // orchagent turns into a SAI scheduler on the queue.
 //
+// The rate of a sequence with several inputs caps them together, so it goes
+// on a SCHEDULER entry of the sequence's own, keyed <policy>@<sequence>, which
+// a bound interface takes as its port shaper in PORT_QOS_MAP.
+//
 // Without queue-ids in the request, a scheduler's queue index is derived from
 // its sequence, counting down from the highest sequence in the policy, so in a
 // two scheduler policy sequence 0 drains queue 1 and sequence 1 drains queue 0.
@@ -127,6 +131,7 @@ func qosSchedCleanupTbl() map[string]interface{} {
 		"SCHEDULER":         schedKeys,
 		"QOS_UMF_SCHEDULER": umfKeys,
 		"QUEUE":             queueKeys,
+		"PORT_QOS_MAP":      map[string]interface{}{qosSchedIntf: "", qosSchedIntf2: ""},
 	}
 }
 
@@ -632,6 +637,215 @@ func Test_qos_sched_split_sequence_rebinds_queue(t *testing.T) {
 		}}}
 	t.Run("Verify untouched sequence stays bound",
 		verifyDbResult(rclient, "QUEUE|"+qosSchedIntf+"|"+qosSchedQueueHiId, expected_map, false))
+
+	t.Log("\n\n+++++++++++++ Done ++++++++++++")
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Port shaper
+////////////////////////////////////////////////////////////////////////////////
+
+// qosSchedShapedPolicyJson is qosSchedFpPolicyJson with a two-rate-three-color
+// rate on the weighted sequence, which caps its three queues together. With
+// strictRate the strict sequence sets a rate as well.
+func qosSchedShapedPolicyJson(name string, strictRate bool) string {
+	strictType, strictRateJson := "", ""
+	if strictRate {
+		strictType = `,"type":"TWO_RATE_THREE_COLOR"`
+		strictRateJson = `,"two-rate-three-color":{"config":{"cir":"100000000","pir":"200000000"}}`
+	}
+	return `{"openconfig-qos:scheduler-policy":[{
+		"name":"` + name + `",
+		"config":{"name":"` + name + `"},
+		"schedulers":{"scheduler":[
+		{
+			"sequence":0,
+			"config":{"sequence":0,"priority":"STRICT"` + strictType + `},
+			"inputs":{"input":[
+				{"id":"AF4","config":{"id":"AF4","input-type":"QUEUE","queue":"AF4","weight":"99"}},
+				{"id":"NC1","config":{"id":"NC1","input-type":"QUEUE","queue":"NC1","weight":"100"}}]}` + strictRateJson + `
+		},
+		{
+			"sequence":1,
+			"config":{"sequence":1,"type":"TWO_RATE_THREE_COLOR"},
+			"inputs":{"input":[
+				{"id":"BE1","config":{"id":"BE1","input-type":"QUEUE","queue":"BE1","weight":"1"}},
+				{"id":"BE0","config":{"id":"BE0","input-type":"QUEUE","queue":"BE0","weight":"2"}},
+				{"id":"AF1","config":{"id":"AF1","input-type":"QUEUE","queue":"AF1","weight":"4"}}]},
+			"two-rate-three-color":{"config":{"cir":"1000000000","pir":"2000000000","bc":10000,"be":20000}}
+		}]}
+	}]}`
+}
+
+// qosSchedPortShaper is the expected PORT_QOS_MAP row of an interface bound to
+// the port shaper sched.
+func qosSchedPortShaper(ifName string, sched string) map[string]interface{} {
+	return map[string]interface{}{"PORT_QOS_MAP": map[string]interface{}{
+		ifName: map[string]interface{}{"scheduler": sched}}}
+}
+
+// qosSchedPortUnshaped is the expected PORT_QOS_MAP row of an interface whose
+// port shaper was its only field and was removed.
+func qosSchedPortUnshaped(ifName string) map[string]interface{} {
+	return map[string]interface{}{"PORT_QOS_MAP": map[string]interface{}{
+		ifName: map[string]interface{}{"NULL": "NULL"}}}
+}
+
+// Test_qos_sched_port_shaper covers the rate of a sequence with several inputs,
+// which OpenConfig applies to the inputs together. It has to become a port
+// shaper rather than a copy of the rate on every queue, which would let each
+// queue reach the full rate on its own. An interface bound to the policy takes
+// the shaper, and one moved to a policy without one loses it.
+func Test_qos_sched_port_shaper(t *testing.T) {
+	defer qosSchedSetup()()
+
+	qosSchedCreatePolicy(t, qosSchedSp2)
+
+	t.Log("\n\n+++++++++++++ The rate of the sequence goes on a scheduler of its own ++++++++++++")
+	t.Run("Create policy",
+		processSetRequest(qosSchedPolicyUrl, qosSchedShapedPolicyJson(qosSchedSp, false), "PUT", false, nil))
+	time.Sleep(1 * time.Second)
+
+	expected_map := map[string]interface{}{"SCHEDULER": map[string]interface{}{
+		qosSchedSp + "@1": map[string]interface{}{
+			"type": "DWRR",
+			"cir":  "125000000",
+			"pir":  "250000000",
+			"cbs":  "10000",
+			"pbs":  "20000",
+		}}}
+	t.Run("Verify port shaper",
+		verifyDbResult(rclient, "SCHEDULER|"+qosSchedSp+"@1", expected_map, false))
+
+	expected_map = map[string]interface{}{"SCHEDULER": map[string]interface{}{
+		qosSchedSp + "@1@BE0": map[string]interface{}{"type": "DWRR", "weight": "2"}}}
+	t.Run("Verify input carries its weight alone",
+		verifyDbResult(rclient, "SCHEDULER|"+qosSchedSp+"@1@BE0", expected_map, false))
+
+	t.Run("Verify no shaper for a sequence without a rate",
+		verifyDbResult(rclient, "SCHEDULER|"+qosSchedSp+"@0", map[string]interface{}{}, false))
+
+	t.Log("\n\n+++++++++++++ Binding the policy binds the port shaper ++++++++++++")
+	t.Run("Bind policy",
+		processSetRequest(qosSchedEgressBindUrl(qosSchedIntf),
+			`{"config":{"name":"`+qosSchedSp+`"}}`, "PATCH", false, nil))
+	time.Sleep(1 * time.Second)
+
+	t.Run("Verify port shaper bound",
+		verifyDbResult(rclient, "PORT_QOS_MAP|"+qosSchedIntf, qosSchedPortShaper(qosSchedIntf, qosSchedSp+"@1"), false))
+
+	expected_map = map[string]interface{}{"QUEUE": map[string]interface{}{
+		qosSchedIntf + "|0": map[string]interface{}{"scheduler": qosSchedSp + "@1@BE1"}}}
+	t.Run("Verify queue keeps its own scheduler",
+		verifyDbResult(rclient, "QUEUE|"+qosSchedIntf+"|0", expected_map, false))
+
+	t.Log("\n\n+++++++++++++ Read back ++++++++++++")
+	seqUrl := qosSchedPolicyUrl + "/scheduler-policy[name=" + qosSchedSp + "]/schedulers/scheduler[sequence=1]"
+	t.Run("Get rate",
+		processGetRequest(seqUrl+"/two-rate-three-color/config", nil,
+			`{"openconfig-qos:config":{"bc":10000,"be":20000,"cir":"1000000000","pir":"2000000000"}}`, false))
+	t.Run("Get sequence state",
+		processGetRequest(seqUrl+"/state", nil,
+			`{"openconfig-qos:state":{"sequence":1,"type":"openconfig-qos-types:TWO_RATE_THREE_COLOR"}}`, false))
+	t.Run("Get input state",
+		processGetRequest(qosSchedPolicyInputUrl(qosSchedSp, "1", "BE0")+"/state", nil,
+			`{"openconfig-qos:state":{"id":"BE0","input-type":"QUEUE","queue":"BE0","weight":"2"}}`, false))
+
+	t.Log("\n\n+++++++++++++ A policy without a shaper unbinds it ++++++++++++")
+	t.Run("Rebind policy",
+		processSetRequest(qosSchedEgressBindUrl(qosSchedIntf),
+			`{"config":{"name":"`+qosSchedSp2+`"}}`, "PATCH", false, nil))
+	time.Sleep(1 * time.Second)
+
+	t.Run("Verify port shaper unbound",
+		verifyDbResult(rclient, "PORT_QOS_MAP|"+qosSchedIntf, qosSchedPortUnshaped(qosSchedIntf), false))
+
+	t.Log("\n\n+++++++++++++ Done ++++++++++++")
+}
+
+// Test_qos_sched_port_shaper_split_sequence covers a bound single input sequence
+// with a rate gaining a second input. Its row becomes the port shaper of the
+// sequence, its queue follows the input to a row of its own, and the bound
+// interface takes the shaper. Unbinding the interface removes the shaper.
+func Test_qos_sched_port_shaper_split_sequence(t *testing.T) {
+	defer qosSchedSetup()()
+
+	qosSchedCreatePolicy(t, qosSchedSp)
+	t.Run("Bind policy",
+		processSetRequest(qosSchedEgressBindUrl(qosSchedIntf),
+			`{"config":{"name":"`+qosSchedSp+`"}}`, "PATCH", false, nil))
+	time.Sleep(1 * time.Second)
+
+	t.Log("\n\n+++++++++++++ Sequence 1 gains a second input ++++++++++++")
+	url_body_json := `{"openconfig-qos:scheduler-policy":[{
+		"name":"` + qosSchedSp + `",
+		"config":{"name":"` + qosSchedSp + `"},
+		"schedulers":{"scheduler":[
+		{
+			"sequence":0,
+			"config":{"sequence":0,"priority":"STRICT"},
+			"inputs":{"input":[{"id":"` + qosSchedQueueHi + `",
+				"config":{"id":"` + qosSchedQueueHi + `","input-type":"QUEUE"}}]}
+		},
+		{
+			"sequence":1,
+			"config":{"sequence":1,"type":"TWO_RATE_THREE_COLOR"},
+			"inputs":{"input":[
+				{"id":"BE1","config":{"id":"BE1","input-type":"QUEUE","weight":"10"}},
+				{"id":"BE0","config":{"id":"BE0","input-type":"QUEUE","weight":"20"}}]},
+			"two-rate-three-color":{"config":{"cir":"1000000000","pir":"2000000000"}}
+		}]}
+	}]}`
+	t.Run("Replace policy",
+		processSetRequest(qosSchedPolicyUrl, url_body_json, "PUT", false, nil))
+	time.Sleep(1 * time.Second)
+
+	expected_map := map[string]interface{}{"SCHEDULER": map[string]interface{}{
+		qosSchedSp + "@1": map[string]interface{}{
+			"type": "DWRR",
+			"cir":  "125000000",
+			"pir":  "250000000",
+		}}}
+	t.Run("Verify row became the port shaper",
+		verifyDbResult(rclient, "SCHEDULER|"+qosSchedSp+"@1", expected_map, false))
+	t.Run("Verify shaper records no input",
+		verifyDbResult(rclient, "QOS_UMF_SCHEDULER|"+qosSchedSp+"@1", map[string]interface{}{}, false))
+
+	expected_map = map[string]interface{}{"QUEUE": map[string]interface{}{
+		qosSchedIntf + "|" + qosSchedQueueLoId: map[string]interface{}{
+			"scheduler": qosSchedSp + "@1@BE1",
+		}}}
+	t.Run("Verify queue follows its input",
+		verifyDbResult(rclient, "QUEUE|"+qosSchedIntf+"|"+qosSchedQueueLoId, expected_map, false))
+
+	t.Run("Verify bound interface takes the shaper",
+		verifyDbResult(rclient, "PORT_QOS_MAP|"+qosSchedIntf, qosSchedPortShaper(qosSchedIntf, qosSchedSp+"@1"), false))
+
+	t.Log("\n\n+++++++++++++ Unbinding removes the port shaper ++++++++++++")
+	t.Run("Unbind policy", processDeleteRequest(qosSchedEgressBindUrl(qosSchedIntf), false))
+	time.Sleep(1 * time.Second)
+
+	t.Run("Verify port shaper unbound",
+		verifyDbResult(rclient, "PORT_QOS_MAP|"+qosSchedIntf, qosSchedPortUnshaped(qosSchedIntf), false))
+
+	t.Log("\n\n+++++++++++++ Done ++++++++++++")
+}
+
+// Test_qos_sched_port_shaper_one_per_policy covers two sequences with several
+// inputs each setting a rate. An interface has a single port shaper, so the
+// policy is refused rather than left to cap only one of them.
+func Test_qos_sched_port_shaper_one_per_policy(t *testing.T) {
+	defer qosSchedSetup()()
+
+	expErr := tlerr.InvalidArgs("Scheduler policy %v: only one scheduler with several inputs may set a rate, as an interface has a single port shaper",
+		qosSchedSp)
+	t.Run("Create policy",
+		processSetRequest(qosSchedPolicyUrl, qosSchedShapedPolicyJson(qosSchedSp, true), "PUT", true, expErr))
+
+	for _, seq := range []string{"0", "1"} {
+		t.Run("Verify no shaper "+seq,
+			verifyDbResult(rclient, "SCHEDULER|"+qosSchedSp+"@"+seq, map[string]interface{}{}, false))
+	}
 
 	t.Log("\n\n+++++++++++++ Done ++++++++++++")
 }
