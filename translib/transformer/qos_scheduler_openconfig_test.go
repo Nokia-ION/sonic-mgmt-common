@@ -39,7 +39,9 @@ package transformer_test
 //
 // The rate of a sequence with several inputs caps them together, so it goes
 // on a SCHEDULER entry of the sequence's own, keyed <policy>@<sequence>, which
-// a bound interface takes as its port shaper in PORT_QOS_MAP.
+// a bound interface takes as its port shaper in PORT_QOS_MAP. SAI takes no
+// minimum bandwidth on a port, so the committed rate of the shaper is kept in
+// QOS_UMF_SCHEDULER.
 //
 // Without queue-ids in the request, a scheduler's queue index is derived from
 // its sequence, counting down from the highest sequence in the policy, so in a
@@ -709,13 +711,16 @@ func Test_qos_sched_port_shaper(t *testing.T) {
 	expected_map := map[string]interface{}{"SCHEDULER": map[string]interface{}{
 		qosSchedSp + "@1": map[string]interface{}{
 			"type": "DWRR",
-			"cir":  "125000000",
 			"pir":  "250000000",
-			"cbs":  "10000",
 			"pbs":  "20000",
 		}}}
 	t.Run("Verify port shaper",
 		verifyDbResult(rclient, "SCHEDULER|"+qosSchedSp+"@1", expected_map, false))
+
+	expected_map = map[string]interface{}{"QOS_UMF_SCHEDULER": map[string]interface{}{
+		qosSchedSp + "@1": map[string]interface{}{"cir": "125000000", "cbs": "10000"}}}
+	t.Run("Verify committed rate kept off the port",
+		verifyDbResult(rclient, "QOS_UMF_SCHEDULER|"+qosSchedSp+"@1", expected_map, false))
 
 	expected_map = map[string]interface{}{"SCHEDULER": map[string]interface{}{
 		qosSchedSp + "@1@BE0": map[string]interface{}{"type": "DWRR", "weight": "2"}}}
@@ -803,13 +808,14 @@ func Test_qos_sched_port_shaper_split_sequence(t *testing.T) {
 	expected_map := map[string]interface{}{"SCHEDULER": map[string]interface{}{
 		qosSchedSp + "@1": map[string]interface{}{
 			"type": "DWRR",
-			"cir":  "125000000",
 			"pir":  "250000000",
 		}}}
 	t.Run("Verify row became the port shaper",
 		verifyDbResult(rclient, "SCHEDULER|"+qosSchedSp+"@1", expected_map, false))
-	t.Run("Verify shaper records no input",
-		verifyDbResult(rclient, "QOS_UMF_SCHEDULER|"+qosSchedSp+"@1", map[string]interface{}{}, false))
+	expected_map = map[string]interface{}{"QOS_UMF_SCHEDULER": map[string]interface{}{
+		qosSchedSp + "@1": map[string]interface{}{"cir": "125000000"}}}
+	t.Run("Verify shaper records its committed rate and no input",
+		verifyDbResult(rclient, "QOS_UMF_SCHEDULER|"+qosSchedSp+"@1", expected_map, false))
 
 	expected_map = map[string]interface{}{"QUEUE": map[string]interface{}{
 		qosSchedIntf + "|" + qosSchedQueueLoId: map[string]interface{}{

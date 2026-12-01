@@ -174,6 +174,10 @@ var qosSchedSeqFields = []string{"type", "meter_type", "cir", "pir", "cbs", "pbs
 // SCHEDULER fields of the rate of a sequence.
 var qosSchedRateFields = []string{"meter_type", "cir", "pir", "cbs", "pbs"}
 
+// SCHEDULER fields of a minimum bandwidth, which SAI refuses on a port
+// scheduler. A port shaper keeps them in QOS_UMF_SCHEDULER instead.
+var qosSchedMinRateFields = []string{"cir", "cbs"}
+
 // qosSchedulerKey names the SCHEDULER of one input. SONiC attaches a scheduler
 // to a single queue, so a sequence feeding several queues needs one scheduler
 // per queue, each carrying that queue's weight. The rate of such a sequence
@@ -247,6 +251,23 @@ func qosSchedShapers(rows map[string]qosSchedRow) map[string]bool {
 	return shapers
 }
 
+// qosSchedWithMinRate adds to a SCHEDULER row the minimum bandwidth its port
+// shaper keeps in QOS_UMF_SCHEDULER.
+func qosSchedWithMinRate(sched db.Value, umf db.Value) db.Value {
+	out := db.Value{Field: make(map[string]string, len(sched.Field)+len(qosSchedMinRateFields))}
+	for f, v := range sched.Field {
+		out.Field[f] = v
+	}
+	for _, f := range qosSchedMinRateFields {
+		if v, ok := umf.Field[f]; ok {
+			if _, have := out.Field[f]; !have {
+				out.Field[f] = v
+			}
+		}
+	}
+	return out
+}
+
 func qosReadSchedRow(d *db.DB, key string) (qosSchedRow, error) {
 	row := qosSchedRow{key: key}
 	var err error
@@ -306,10 +327,10 @@ func qosSchedSeqValues(inParams XfmrParams, spName string,
 	var prevCir, prevPir uint64
 	var prevCirOk, prevPirOk bool
 	if prev != nil && inParams.oper != REPLACE {
-		if v, err := strconv.ParseUint(prev.sched.Field["cir"], 10, 64); err == nil {
+		if v, err := strconv.ParseUint(prev.get("cir"), 10, 64); err == nil {
 			prevCir, prevCirOk = v, true
 		}
-		if v, err := strconv.ParseUint(prev.sched.Field["pir"], 10, 64); err == nil {
+		if v, err := strconv.ParseUint(prev.get("pir"), 10, 64); err == nil {
 			prevPir, prevPirOk = v, true
 		}
 	}
@@ -564,14 +585,16 @@ var YangToDb_qos_scheduler_policy_xfmr SubTreeXfmrYangToDb = func(inParams XfmrP
 			 * which a scheduler per queue cannot do. It goes on a scheduler
 			 * of the sequence's own, bound to each interface as its port
 			 * shaper, and the schedulers of the inputs carry their weights
-			 * alone.
+			 * alone. SAI takes no minimum bandwidth on a port, so the shaper
+			 * keeps the committed rate in QOS_UMF_SCHEDULER for reading back
+			 * and SCHEDULER caps the port at the peak rate alone.
 			 */
 			shared := len(sortedIds) > 1
 			if shared {
 				shaperVal := db.Value{Field: make(map[string]string)}
 				if mergeInputs && seqPrev != nil {
 					for _, f := range qosSchedSeqFields {
-						if v, ok := seqPrev.sched.Field[f]; ok {
+						if v := seqPrev.get(f); v != "" {
 							shaperVal.Field[f] = v
 						}
 					}
@@ -584,9 +607,42 @@ var YangToDb_qos_scheduler_policy_xfmr SubTreeXfmrYangToDb = func(inParams XfmrP
 						shaperVal.Field["type"] = "DWRR"
 					}
 					key := spName + "@" + seq
+					umfVal := db.Value{Field: make(map[string]string)}
+					for _, f := range qosSchedMinRateFields {
+						if v, ok := shaperVal.Field[f]; ok {
+							umfVal.Field[f] = v
+							delete(shaperVal.Field, f)
+						}
+					}
 					qosMergeTable(resMap, "SCHEDULER", map[string]db.Value{key: shaperVal})
+					if len(umfVal.Field) > 0 {
+						qosMergeTable(resMap, qosUmfSchedulerTbl, map[string]db.Value{key: umfVal})
+					}
 					newKeys[key] = true
 					newShapers[key] = true
+
+					if seqPrev != nil && seqPrev.key == key {
+						/*
+						 * An update merges into the row, so the shaper sheds
+						 * the minimum bandwidth and what made the row an input
+						 * before its sequence gained another. A replace
+						 * rewrites the row and drops a committed rate it no
+						 * longer has.
+						 */
+						if inParams.oper != REPLACE {
+							stale := db.Value{Field: make(map[string]string)}
+							for _, f := range append([]string{"weight", "id", "queue", "input-type"}, qosSchedMinRateFields...) {
+								if _, ok := seqPrev.sched.Field[f]; ok {
+									stale.Field[f] = ""
+								}
+							}
+							if len(stale.Field) > 0 {
+								qosStageDelete(inParams, "SCHEDULER", key, stale)
+							}
+						} else if len(umfVal.Field) == 0 && len(seqPrev.umf.Field) > 0 {
+							qosStageDelete(inParams, qosUmfSchedulerTbl, key, db.Value{})
+						}
+					}
 				}
 			}
 
@@ -756,17 +812,6 @@ var YangToDb_qos_scheduler_policy_xfmr SubTreeXfmrYangToDb = func(inParams XfmrP
 				 * input goes, and its queues follow the input to its new row.
 				 */
 				qosStageDelete(inParams, qosUmfSchedulerTbl, key, db.Value{})
-				if inParams.oper != REPLACE {
-					stale := db.Value{Field: make(map[string]string)}
-					for _, f := range []string{"weight", "id", "queue", "input-type"} {
-						if _, ok := row.sched.Field[f]; ok {
-							stale.Field[f] = ""
-						}
-					}
-					if len(stale.Field) > 0 {
-						qosStageDelete(inParams, "SCHEDULER", key, stale)
-					}
-				}
 			} else if !allSeqs && !seqDecided[kseq] {
 				continue
 			} else {
@@ -1104,6 +1149,8 @@ var DbToYang_qos_scheduler_policy_xfmr SubTreeXfmrDbToYang = func(inParams XfmrP
 		if inputFilter != "" && inputId != inputFilter {
 			continue
 		}
+		schedConfig = qosSchedWithMinRate(schedConfig, row.umf)
+		schedState = qosSchedWithMinRate(schedState, row.umf)
 		schedCfg, schedInfo, err := getSchedulerAttrFromDb(schedConfig, schedState)
 		if err == nil {
 			/*

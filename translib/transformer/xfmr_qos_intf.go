@@ -622,6 +622,8 @@ func check_port_speed_and_scheduler(inParams XfmrParams, sp_name string, intf st
 		}
 
 		schedCfg, _ := inParams.d.GetEntry(dbSpec, key)
+		umf, _ := inParams.d.GetEntry(&db.TableSpec{Name: qosUmfSchedulerTbl}, key)
+		schedCfg = qosSchedWithMinRate(schedCfg, umf)
 		if val, exist := schedCfg.Field["pir"]; exist {
 			pir, _ := strconv.ParseUint(val, 10, 64)
 			log.V(lvl.DEBUG).Info("pir :", pir, " speed_Bps: ", speed_Bps)

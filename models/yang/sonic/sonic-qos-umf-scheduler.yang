@@ -11,6 +11,11 @@ module sonic-qos-umf-scheduler {
     description
         "SONIC QOS_UMF_SCHEDULER";
 
+    revision 2026-12-01 {
+        description
+        "Add the committed rate of a port shaper.";
+    }
+
     revision 2026-09-28 {
         description
         "Initial revision.";
@@ -24,7 +29,9 @@ module sonic-qos-umf-scheduler {
                   "The OpenConfig scheduler input behind each SCHEDULER entry of
                   the same name. orchagent takes only SAI scheduler attributes
                   in SCHEDULER, so the input, and the weight of a strict
-                  scheduler, which SAI does not take, are kept here.";
+                  scheduler, which SAI does not take, are kept here. So is the
+                  committed rate of a port shaper, as SAI takes no minimum
+                  bandwidth on a port.";
 
                 leaf name {
                     type string;
@@ -52,6 +59,16 @@ module sonic-qos-umf-scheduler {
 
                 leaf weight {
                     type uint64;
+                }
+
+                leaf cir {
+                    type uint64;
+                    units Bps;
+                }
+
+                leaf cbs {
+                    type uint32;
+                    units bytes;
                 }
             }
         }
