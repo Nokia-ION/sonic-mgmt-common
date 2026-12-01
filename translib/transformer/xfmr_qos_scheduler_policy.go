@@ -79,7 +79,8 @@ func Subscribe_qos_scheduler_policy_xfmr(inParams XfmrSubscInParams) (XfmrSubscO
 }
 
 // qosSchedSubscKey is the SCHEDULER key, or key pattern, backing a scheduler
-// path. A sequence with several inputs has a row per input and none of its own.
+// path. A sequence with several inputs has a row per input, and one of its own
+// only when it sets a rate.
 func qosSchedSubscKey(d *db.DB, name string, seq string, inputId string) string {
 	if name == "" {
 		name = "*"
@@ -91,7 +92,13 @@ func qosSchedSubscKey(d *db.DB, name string, seq string, inputId string) string 
 	if name == "*" || d == nil {
 		return key
 	}
-	if _, err := d.GetEntry(&db.TableSpec{Name: "SCHEDULER"}, db.Key{Comp: []string{key}}); err == nil {
+	ts := &db.TableSpec{Name: "SCHEDULER"}
+	if inputId != "" {
+		if _, err := d.GetEntry(ts, db.Key{Comp: []string{key + "@" + inputId}}); err == nil {
+			return key + "@" + inputId
+		}
+	}
+	if _, err := d.GetEntry(ts, db.Key{Comp: []string{key}}); err == nil {
 		return key
 	}
 	if inputId != "" {
@@ -164,9 +171,14 @@ var qosSchedInputIdRe = regexp.MustCompile(`^[-a-zA-Z0-9_]{1,64}$`)
 // SCHEDULER fields shared by every input of a sequence.
 var qosSchedSeqFields = []string{"type", "meter_type", "cir", "pir", "cbs", "pbs"}
 
+// SCHEDULER fields of the rate of a sequence.
+var qosSchedRateFields = []string{"meter_type", "cir", "pir", "cbs", "pbs"}
+
 // qosSchedulerKey names the SCHEDULER of one input. SONiC attaches a scheduler
 // to a single queue, so a sequence feeding several queues needs one scheduler
-// per queue, each carrying that queue's weight.
+// per queue, each carrying that queue's weight. The rate of such a sequence
+// caps its queues together, so it goes on a port shaper keyed
+// <policy>@<sequence> instead; see qosSchedShapers.
 func qosSchedulerKey(spName string, seq string, inputId string, nInputs int) string {
 	if nInputs > 1 {
 		return spName + "@" + seq + "@" + inputId
@@ -213,6 +225,26 @@ func (r qosSchedRow) inputId() string {
 	}
 	_, _, id, _ := qosParseSchedulerKey(r.key)
 	return id
+}
+
+// qosSchedShapers picks the port shapers out of the SCHEDULER rows of one
+// policy. The shaper of a sequence with several inputs is keyed by the
+// sequence alone and feeds no queue itself, while each input has a row of its
+// own. A CoPP scheduler is keyed the same way but has no input rows beside it.
+func qosSchedShapers(rows map[string]qosSchedRow) map[string]bool {
+	split := make(map[string]bool)
+	for key := range rows {
+		if name, seq, id, ok := qosParseSchedulerKey(key); ok && id != "" {
+			split[name+"@"+seq] = true
+		}
+	}
+	shapers := make(map[string]bool)
+	for key, row := range rows {
+		if split[key] && row.get("queue") == "" && row.get("id") == "" {
+			shapers[key] = true
+		}
+	}
+	return shapers
 }
 
 func qosReadSchedRow(d *db.DB, key string) (qosSchedRow, error) {
@@ -447,6 +479,7 @@ var YangToDb_qos_scheduler_policy_xfmr SubTreeXfmrYangToDb = func(inParams XfmrP
 			intfInRequest[ifName] = true
 		}
 		newKeys := make(map[string]bool)
+		newShapers := make(map[string]bool)
 		newKeyOfInput := make(map[string]string)
 		seqDecided := make(map[string]bool)
 
@@ -526,6 +559,37 @@ var YangToDb_qos_scheduler_policy_xfmr SubTreeXfmrYangToDb = func(inParams XfmrP
 				return nil, errors.New("Failed to get qos queue map: " + qMapType)
 			}
 
+			/*
+			 * The rate of a sequence with several inputs caps them together,
+			 * which a scheduler per queue cannot do. It goes on a scheduler
+			 * of the sequence's own, bound to each interface as its port
+			 * shaper, and the schedulers of the inputs carry their weights
+			 * alone.
+			 */
+			shared := len(sortedIds) > 1
+			if shared {
+				shaperVal := db.Value{Field: make(map[string]string)}
+				if mergeInputs && seqPrev != nil {
+					for _, f := range qosSchedSeqFields {
+						if v, ok := seqPrev.sched.Field[f]; ok {
+							shaperVal.Field[f] = v
+						}
+					}
+				}
+				for f, v := range seqFields {
+					shaperVal.Field[f] = v
+				}
+				if shaperVal.Field["cir"] != "" || shaperVal.Field["pir"] != "" {
+					if shaperVal.Field["type"] == "" {
+						shaperVal.Field["type"] = "DWRR"
+					}
+					key := spName + "@" + seq
+					qosMergeTable(resMap, "SCHEDULER", map[string]db.Value{key: shaperVal})
+					newKeys[key] = true
+					newShapers[key] = true
+				}
+			}
+
 			for _, id := range sortedIds {
 				key := qosSchedulerKey(spName, seq, id, len(sortedIds))
 				schedVal := db.Value{Field: make(map[string]string)}
@@ -557,6 +621,11 @@ var YangToDb_qos_scheduler_policy_xfmr SubTreeXfmrYangToDb = func(inParams XfmrP
 				}
 				for f, v := range seqFields {
 					schedVal.Field[f] = v
+				}
+				if shared {
+					for _, f := range qosSchedRateFields {
+						delete(schedVal.Field, f)
+					}
 				}
 
 				umfVal.Field["id"] = id
@@ -594,11 +663,16 @@ var YangToDb_qos_scheduler_policy_xfmr SubTreeXfmrYangToDb = func(inParams XfmrP
 					/*
 					 * An update merges into the row, so what orchagent must not
 					 * see has to be removed from it: a weight on a scheduler
-					 * turned strict, and the input fields rows kept before
-					 * QOS_UMF_SCHEDULER.
+					 * turned strict, the input fields rows kept before
+					 * QOS_UMF_SCHEDULER, and a rate rows of a sequence with
+					 * several inputs carried before the port shaper.
 					 */
 					stale := db.Value{Field: make(map[string]string)}
-					for _, f := range []string{"id", "queue", "input-type"} {
+					staleFields := []string{"id", "queue", "input-type"}
+					if shared {
+						staleFields = append(staleFields, qosSchedRateFields...)
+					}
+					for _, f := range staleFields {
 						if _, ok := prev.sched.Field[f]; ok {
 							stale.Field[f] = ""
 						}
@@ -647,13 +721,58 @@ var YangToDb_qos_scheduler_policy_xfmr SubTreeXfmrYangToDb = func(inParams XfmrP
 		 * to restate the fields the queue already has.
 		 */
 		allSeqs := inParams.oper == REPLACE && !seqInPath
+
+		// An interface has a single port shaper.
+		shapers := make(map[string]bool)
+		for key := range newShapers {
+			shapers[key] = true
+		}
+		dbShapers := qosSchedShapers(dbRows)
+		dbShaper := ""
+		for key := range dbShapers {
+			dbShaper = key
+			if _, kseq, _, _ := qosParseSchedulerKey(key); !allSeqs && !seqDecided[kseq] {
+				shapers[key] = true
+			}
+		}
+		if len(shapers) > 1 {
+			return nil, tlerr.InvalidArgs("Scheduler policy %v: only one scheduler with several inputs may set a rate, as an interface has a single port shaper",
+				spName)
+		}
+		shaper := ""
+		for key := range shapers {
+			shaper = key
+		}
+
 		for key, row := range dbRows {
 			_, kseq, _, _ := qosParseSchedulerKey(key)
-			if newKeys[key] || (!allSeqs && !seqDecided[kseq]) {
+			if newKeys[key] {
+				if !newShapers[key] || dbShapers[key] {
+					continue
+				}
+				/*
+				 * The row of a single input becomes the shaper of its
+				 * sequence when the sequence gains an input. What made it an
+				 * input goes, and its queues follow the input to its new row.
+				 */
+				qosStageDelete(inParams, qosUmfSchedulerTbl, key, db.Value{})
+				if inParams.oper != REPLACE {
+					stale := db.Value{Field: make(map[string]string)}
+					for _, f := range []string{"weight", "id", "queue", "input-type"} {
+						if _, ok := row.sched.Field[f]; ok {
+							stale.Field[f] = ""
+						}
+					}
+					if len(stale.Field) > 0 {
+						qosStageDelete(inParams, "SCHEDULER", key, stale)
+					}
+				}
+			} else if !allSeqs && !seqDecided[kseq] {
 				continue
+			} else {
+				qosStageDelete(inParams, "SCHEDULER", key, db.Value{})
+				qosStageDelete(inParams, qosUmfSchedulerTbl, key, db.Value{})
 			}
-			qosStageDelete(inParams, "SCHEDULER", key, db.Value{})
-			qosStageDelete(inParams, qosUmfSchedulerTbl, key, db.Value{})
 			if queueRefs == nil {
 				queueRefs = qosQueueSchedulerRefs(inParams.d)
 			}
@@ -678,6 +797,28 @@ var YangToDb_qos_scheduler_policy_xfmr SubTreeXfmrYangToDb = func(inParams XfmrP
 				}
 				qosMergeTable(resMap, qosQueueTbl, map[string]db.Value{qKey: qVal})
 			}
+		}
+
+		/*
+		 * The interfaces this request binds take the port shaper of the
+		 * policy, or lose the one an earlier policy left. When the shaper
+		 * itself changes, so do the interfaces CONFIG_DB already binds, which
+		 * a replace of /qos drops instead if it leaves them out.
+		 */
+		ports := make(map[string]bool)
+		for _, ifName := range intfs {
+			ports[ifName] = true
+		}
+		if rebindDbQueues && shaper != dbShaper {
+			if queueRefs == nil {
+				queueRefs = qosQueueSchedulerRefs(inParams.d)
+			}
+			for _, ifName := range qosSchedPolicyPorts(inParams.d, spName, queueRefs) {
+				ports[ifName] = true
+			}
+		}
+		for ifName := range ports {
+			qosStagePortShaper(inParams, resMap, ifName, shaper, !intfInRequest[ifName])
 		}
 	}
 	log.V(lvl.DEBUG).Infof("resMap %v", resMap)
@@ -965,15 +1106,23 @@ var DbToYang_qos_scheduler_policy_xfmr SubTreeXfmrDbToYang = func(inParams XfmrP
 		}
 		schedCfg, schedInfo, err := getSchedulerAttrFromDb(schedConfig, schedState)
 		if err == nil {
+			/*
+			 * The inputs of a sequence with a port shaper carry no rate, so
+			 * they leave the type the shaper gives the sequence alone.
+			 */
 			schedObj.Sequence = &seq
 			if sched_config {
 				schedObj.Config.Sequence = &seq
-				schedObj.Config.Type = schedCfg.schedType
+				if schedCfg.schedType != ocbinds.OpenconfigQosTypes_QOS_SCHEDULER_TYPE_UNSET {
+					schedObj.Config.Type = schedCfg.schedType
+				}
 				schedObj.Config.Priority = schedCfg.priority
 			}
 			if sched_state {
 				schedObj.State.Sequence = &seq
-				schedObj.State.Type = schedInfo.schedType
+				if schedInfo.schedType != ocbinds.OpenconfigQosTypes_QOS_SCHEDULER_TYPE_UNSET {
+					schedObj.State.Type = schedInfo.schedType
+				}
 				schedObj.State.Priority = schedInfo.priority
 			}
 			if schedCfg.schedType == ocbinds.OpenconfigQosTypes_QOS_SCHEDULER_TYPE_TWO_RATE_THREE_COLOR && t23c_config {

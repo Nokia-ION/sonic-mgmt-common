@@ -11,7 +11,10 @@ import (
 	log "github.com/golang/glog"
 )
 
-const qosQueueTbl = "QUEUE"
+const (
+	qosQueueTbl   = "QUEUE"
+	qosPortQosTbl = "PORT_QOS_MAP"
+)
 
 func init() {
 	parseQueueMapJSONFile()
@@ -233,13 +236,103 @@ func qosSchedPolicySchedulers(d *db.DB, spName string) []string {
 	return schedKeys
 }
 
+// qosPortTakesShaper reports whether ifName can carry a port shaper. qosorch
+// takes a PORT_QOS_MAP scheduler on a physical port only.
+func qosPortTakesShaper(ifName string) bool {
+	return ifName != CPU && !strings.HasPrefix(ifName, PORTCHANNEL) && !strings.HasPrefix(ifName, VLAN)
+}
+
+// qosPortScheduler is the port shaper ifName is bound to, if any.
+func qosPortScheduler(d *db.DB, ifName string) string {
+	if d == nil {
+		return ""
+	}
+	entry, err := d.GetEntry(&db.TableSpec{Name: qosPortQosTbl}, db.Key{Comp: []string{ifName}})
+	if err != nil {
+		return ""
+	}
+	return entry.Field["scheduler"]
+}
+
+// qosStagePortShaper binds ifName to shaper, or unbinds it from any port
+// shaper when shaper is empty. A replace sets the whole PORT_QOS_MAP row, so
+// one that does not restate the other fields of the row passes restate to
+// keep them.
+func qosStagePortShaper(inParams XfmrParams, resMap map[string]map[string]db.Value,
+	ifName string, shaper string, restate bool) {
+
+	if !qosPortTakesShaper(ifName) {
+		return
+	}
+	cur := qosPortScheduler(inParams.d, ifName)
+	if shaper == "" {
+		if cur != "" {
+			qosStageFieldDelete(inParams, qosPortQosTbl, ifName, db.Value{Field: map[string]string{"scheduler": ""}})
+		}
+		return
+	}
+	if cur == shaper && inParams.oper != REPLACE {
+		return
+	}
+	val := db.Value{Field: make(map[string]string)}
+	if restate && inParams.oper == REPLACE && inParams.d != nil {
+		if entry, err := inParams.d.GetEntry(&db.TableSpec{Name: qosPortQosTbl}, db.Key{Comp: []string{ifName}}); err == nil {
+			for f, v := range entry.Field {
+				if f != "NULL" {
+					val.Field[f] = v
+				}
+			}
+		}
+	}
+	val.Field["scheduler"] = shaper
+	qosMergeTable(resMap, qosPortQosTbl, map[string]db.Value{ifName: val})
+}
+
+// qosSchedPolicyPorts lists the interfaces bound to spName in CONFIG_DB, by
+// their queues or their port shaper.
+func qosSchedPolicyPorts(d *db.DB, spName string, queueRefs map[string][]string) []string {
+	seen := make(map[string]bool)
+	for sched, qKeys := range queueRefs {
+		if name, _, _, ok := qosParseSchedulerKey(sched); !ok || name != spName {
+			continue
+		}
+		for _, qKey := range qKeys {
+			seen[strings.SplitN(qKey, "|", 2)[0]] = true
+		}
+	}
+	if d != nil {
+		ts := &db.TableSpec{Name: qosPortQosTbl}
+		if keys, err := d.GetKeys(ts); err == nil {
+			for _, key := range keys {
+				if key.Len() != 1 {
+					continue
+				}
+				entry, err := d.GetEntry(ts, key)
+				if err != nil {
+					continue
+				}
+				if name, _, _, ok := qosParseSchedulerKey(entry.Field["scheduler"]); ok && name == spName {
+					seen[key.Get(0)] = true
+				}
+			}
+		}
+	}
+	ports := make([]string, 0, len(seen))
+	for ifName := range seen {
+		ports = append(ports, ifName)
+	}
+	return ports
+}
+
 // qosBindEgressSchedPolicy resolves every scheduler of spName to the queue it
-// drains on ifName and returns the QUEUE rows carrying the binding.
-func qosBindEgressSchedPolicy(inParams XfmrParams, ifName string, spName string) (map[string]db.Value, error) {
+// drains on ifName and returns the QUEUE rows carrying the binding, and the
+// port shaper of the policy, if it has one.
+func qosBindEgressSchedPolicy(inParams XfmrParams, ifName string, spName string) (map[string]db.Value, string, error) {
 	queueTblMap := make(map[string]db.Value)
+	rows := make(map[string]qosSchedRow)
 	schedKeys := qosSchedPolicySchedulers(inParams.d, spName)
 	if len(schedKeys) == 0 {
-		return nil, tlerr.NotFoundError{Format: "Scheduler policy " + spName + " not found"}
+		return nil, "", tlerr.NotFoundError{Format: "Scheduler policy " + spName + " not found"}
 	}
 
 	onQueue := isSchedulerOnQueue(ifName)
@@ -252,11 +345,13 @@ func qosBindEgressSchedPolicy(inParams XfmrParams, ifName string, spName string)
 		row, err := qosReadSchedRow(inParams.d, schedKey)
 		if err != nil {
 			log.V(tlerr.ErrorSeverity(err)).Infof("qosBindEgressSchedPolicy: unable to read SCHEDULER|%v: %v", schedKey, err)
-			return nil, err
+			return nil, "", err
 		}
+		rows[schedKey] = row
 		/*
 		 * A policing scheduler meters a classifier rather than draining a
-		 * queue, so it names no queue and has no egress binding.
+		 * queue, so it names no queue and has no egress binding. Neither has
+		 * a port shaper, which is bound to the port instead.
 		 */
 		queueName := row.get("queue")
 		if queueName == "" {
@@ -264,7 +359,7 @@ func qosBindEgressSchedPolicy(inParams XfmrParams, ifName string, spName string)
 		}
 		qid, err := getNativeQueueName(ifName, queueName)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		key := ifName + "|" + qid
 		if _, ok := queueTblMap[key]; !ok {
@@ -276,9 +371,13 @@ func qosBindEgressSchedPolicy(inParams XfmrParams, ifName string, spName string)
 		}
 	}
 	if len(queueTblMap) == 0 {
-		return nil, tlerr.InvalidArgsError{Format: "Scheduler policy " + spName + " drains no queue"}
+		return nil, "", tlerr.InvalidArgsError{Format: "Scheduler policy " + spName + " drains no queue"}
 	}
-	return queueTblMap, nil
+	shaper := ""
+	for key := range qosSchedShapers(rows) {
+		shaper = key
+	}
+	return queueTblMap, shaper, nil
 }
 
 // qosStaleEgressQueues lists the QUEUE keys of ifName carrying a scheduler that
@@ -413,7 +512,7 @@ func qosApplyEgressSchedPolicy(inParams XfmrParams, ifName string,
 	 * Refusing it here for not being in CONFIG_DB yet would reject a combined
 	 * create and bind. The rows a previous policy owned still have to go, and
 	 * they are recognisable without resolving the incoming policy at all: they
-	 * name a different one.
+	 * name a different one. That transformer binds the port shaper too.
 	 */
 	if qosSchedPolicyInRequest(inParams, spName) {
 		qosStageStaleEgressQueues(inParams, ifName, spName,
@@ -421,12 +520,14 @@ func qosApplyEgressSchedPolicy(inParams XfmrParams, ifName string,
 		return nil
 	}
 
-	queueTblMap, err := qosBindEgressSchedPolicy(inParams, ifName, spName)
+	queueTblMap, shaper, err := qosBindEgressSchedPolicy(inParams, ifName, spName)
 	if err != nil {
 		return err
 	}
 	qosStageStaleEgressQueues(inParams, ifName, spName, queueTblMap)
 	qosMergeTable(resMap, qosQueueTbl, queueTblMap)
+	// A replace of the output alone leaves the classifiers of the port as they are.
+	qosStagePortShaper(inParams, resMap, ifName, shaper, strings.Contains(inParams.requestUri, "/output"))
 	return nil
 }
 
@@ -438,6 +539,15 @@ func qosEgressSchedPolicyDelete(inParams XfmrParams, ifName string) map[string]d
 		queueTblMap[dbKey] = qosEgressSchedUnbindVal(ifName)
 	}
 	return queueTblMap
+}
+
+// qosEgressPortShaperDelete unbinds an interface from the port shaper of its
+// egress scheduler policy.
+func qosEgressPortShaperDelete(inParams XfmrParams, ifName string) map[string]db.Value {
+	if !qosPortTakesShaper(ifName) || qosPortScheduler(inParams.d, ifName) == "" {
+		return nil
+	}
+	return map[string]db.Value{ifName: {Field: map[string]string{"scheduler": ""}}}
 }
 
 func getCfgIntfSpeedMbps(inParams XfmrParams, intf string) (string, error) {

@@ -1023,6 +1023,13 @@ func YangToDb_classifier_intf_qos_map_xfmr(inParams XfmrParams) (map[string]map[
 		return res_map, nil
 	}
 
+	// A replace of the input alone leaves the port shaper of the interface as it is.
+	if inParams.oper == REPLACE && strings.Contains(inParams.requestUri, "/input") {
+		if sched := qosPortScheduler(inParams.d, if_name); sched != "" {
+			portQosTbl[if_name].Field["scheduler"] = sched
+		}
+	}
+
 	bindAcl(aclNames)
 
 	if dot1pName != "" {
