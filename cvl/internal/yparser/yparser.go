@@ -346,6 +346,46 @@ static ly_bool lysc_node_is_union(const struct lysc_node *node)
 	return 1;
 }
 
+static ly_bool lysc_union_string_member_matches(const struct ly_ctx *ctx, const struct lysc_node *node, const char *value)
+{
+	const struct lysc_type_union *utype;
+	const struct lysc_type_str *stype;
+	LY_ARRAY_COUNT_TYPE m, p;
+	ly_bool all_match;
+	ly_bool matched;
+
+	if (node->nodetype == LYS_LEAF) {
+		utype = (const struct lysc_type_union *)((const struct lysc_node_leaf *)node)->type;
+	} else {
+		utype = (const struct lysc_type_union *)((const struct lysc_node_leaflist *)node)->type;
+	}
+
+	LY_ARRAY_FOR(utype->types, m) {
+		if (utype->types[m]->basetype != LY_TYPE_STRING) {
+			continue;
+		}
+		stype = (const struct lysc_type_str *)utype->types[m];
+		if (LY_ARRAY_COUNT(stype->patterns) == 0) {
+			continue;
+		}
+		all_match = 1;
+		LY_ARRAY_FOR(stype->patterns, p) {
+			matched = (ly_pattern_match(ctx, stype->patterns[p]->expr, value, 0, NULL) == LY_SUCCESS);
+			if (stype->patterns[p]->inverted) {
+				matched = !matched;
+			}
+			if (!matched) {
+				all_match = 0;
+				break;
+			}
+		}
+		if (all_match) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 int lyd_node_leafref_match_in_union(const struct lys_module *module, const char *xpath, const char *value)
 {
 	const struct lysc_node *node = NULL;
@@ -370,6 +410,16 @@ int lyd_node_leafref_match_in_union(const struct lys_module *module, const char 
 	ly_set_free(set, NULL);
 
 	if (!lysc_node_is_union(node)) {
+		return -1;
+	}
+
+	// A union takes the first member type the value matches (RFC 7950
+	// section 9.12), so a value matching a patterned string member is that
+	// literal, not a reference, and needs no instance of the leafref target.
+	// A string member without a pattern matches any value, including real
+	// reference targets, so it decides nothing here. Compiled types carry the
+	// patterns they inherit from typedefs.
+	if (lysc_union_string_member_matches(module->ctx, node, value)) {
 		return -1;
 	}
 
