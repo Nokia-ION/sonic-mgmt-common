@@ -109,6 +109,9 @@ func Test_qos_dscp_classifier_on_lag_and_irb(t *testing.T) {
 		time.Sleep(1 * time.Second)
 		t.Run("Verify unbound on "+intf, processGetRequest(qosRwIntfClassifiersUrl(intf),
 			nil, emptyJson, false))
+		// No NULL placeholder may stay behind to outlive the PortChannel or VLAN.
+		t.Run("Verify row removed on "+intf, verifyDbResult(rclient, "PORT_QOS_MAP|"+intf,
+			map[string]interface{}{}, false))
 	}
 
 	unloadDB(db.ConfigDB, cleanuptbl)
