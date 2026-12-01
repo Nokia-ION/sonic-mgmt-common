@@ -821,6 +821,27 @@ func qosIntfHasDscpMap(inParams XfmrParams, ifName, attrName string) bool {
 	return err == nil && entry.Field[attrName] != ""
 }
 
+// qosAggregateRowEmptied reports whether deleting the given fields leaves the
+// PORT_QOS_MAP row of a PortChannel or VLAN empty. Such a row is removed
+// outright: the NULL placeholder a field delete leaves would outlive the
+// interface, and the config YANG refuses a row naming a missing interface.
+func qosAggregateRowEmptied(inParams XfmrParams, ifName string, deleted db.Value) bool {
+	if inParams.d == nil || !(strings.HasPrefix(ifName, PORTCHANNEL) || strings.HasPrefix(ifName, VLAN)) {
+		return false
+	}
+	entry, err := inParams.d.GetEntry(&db.TableSpec{Name: "PORT_QOS_MAP"},
+		db.Key{Comp: []string{ifName}})
+	if err != nil {
+		return false
+	}
+	for field := range entry.Field {
+		if field != "NULL" && !deleted.Has(field) {
+			return false
+		}
+	}
+	return true
+}
+
 func YangToDb_classifier_intf_qos_map_xfmr(inParams XfmrParams) (map[string]map[string]db.Value, error) {
 	res_map := make(map[string]map[string]db.Value)
 
@@ -987,11 +1008,17 @@ func YangToDb_classifier_intf_qos_map_xfmr(inParams XfmrParams) (map[string]map[
 		unbound := len(aclNames) > 0 || len(portQosTbl[if_name].Field) > 0
 		if mapv4_name == "" && mapv6_name == "" && unbound && !hasDscp {
 			if len(portQosTbl[if_name].Field) > 0 {
+				if qosAggregateRowEmptied(inParams, if_name, portQosTbl[if_name]) {
+					portQosTbl[if_name] = db.Value{Field: map[string]string{}}
+				}
 				res_map[port_qos_map_table] = portQosTbl
 			}
 			return res_map, nil
 		}
 		portQosTbl[if_name].Field[attr_name] = ""
+		if qosAggregateRowEmptied(inParams, if_name, portQosTbl[if_name]) {
+			portQosTbl[if_name] = db.Value{Field: map[string]string{}}
+		}
 		res_map[port_qos_map_table] = portQosTbl
 		return res_map, nil
 	}
