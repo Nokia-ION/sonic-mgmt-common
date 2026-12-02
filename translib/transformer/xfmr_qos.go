@@ -31,6 +31,7 @@ const (
 	TXCACHE_QUEUE_MAP_PREFIX              = "queueMap_"
 	TXCACHE_INTERFACE_TO_QUEUE_TO_OID_MAP = "interfaceToQueueToOidMap"
 	TXCACHE_COUNTERS_QUEUE_TYPE_MAP       = "COUNTERS_QUEUE_TYPE_MAP"
+	TXCACHE_QUEUE_IDS_BEFORE              = "queueIdsBefore"
 	PORT_TN                               = "PORT"
 )
 
@@ -38,12 +39,19 @@ var qMapStr map[string]interface{}
 var queueTypes []string = []string{CPU, FRONT_PANEL}
 var qCounterTblAttr []string = []string{"transmit-pkts", "transmit-octets", "dropped-pkts"}
 var ocQueueHwQueueMap map[string]map[string]string
-var queueMapMutex sync.RWMutex // protects ocQueueHwQueueMap
+
+// ocQueueGivenIds holds the numbers clients gave queues, by a queue-id or
+// through QUEUE_NAME_TO_ID_MAP. A request that numbers no queue keeps them,
+// where the numbers derived from a scheduler policy or taken by default are
+// worked out again.
+var ocQueueGivenIds map[string]map[string]string
+var queueMapMutex sync.RWMutex // protects ocQueueHwQueueMap and ocQueueGivenIds
 
 func TestingQosClearState() {
 	//queueMapMutex.Lock()
 	//defer queueMapMutex.Unlock()
 	ocQueueHwQueueMap = nil
+	ocQueueGivenIds = nil
 	buildQueueNameToIdMapFromDb(nil)
 }
 
@@ -1650,15 +1658,82 @@ func newQueueNameToIdMap() map[string]map[string]string {
 	return qm
 }
 
+// qosCopyQueueIds copies a queue name to id map.
+func qosCopyQueueIds(m map[string]map[string]string) map[string]map[string]string {
+	c := newQueueNameToIdMap()
+	for qtype, ids := range m {
+		if c[qtype] == nil {
+			c[qtype] = make(map[string]string)
+		}
+		for k, v := range ids {
+			c[qtype][k] = v
+		}
+	}
+	return c
+}
+
 func commitToGlobalMap(m map[string]map[string]string) {
 	queueMapMutex.Lock()
 	defer queueMapMutex.Unlock()
-	ocQueueHwQueueMap = newQueueNameToIdMap()
-	for _, qtype := range []string{CPU, FRONT_PANEL} {
-		for k, v := range m[qtype] {
-			ocQueueHwQueueMap[qtype][k] = v
+	ocQueueHwQueueMap = qosCopyQueueIds(m)
+	ocQueueGivenIds = qosCopyQueueIds(m)
+}
+
+// qosMergeQueueIds numbers the queues of m over dst. A hardware queue that m
+// gives to one name is taken from any other name holding it.
+func qosMergeQueueIds(dst, m map[string]map[string]string) {
+	for _, qtype := range queueTypes {
+		cur := dst[qtype]
+		if cur == nil {
+			cur = make(map[string]string)
+			dst[qtype] = cur
+		}
+		for name, id := range m[qtype] {
+			for other, otherId := range cur {
+				if _, inM := m[qtype][other]; otherId == id && !inM {
+					delete(cur, other)
+				}
+			}
+			cur[name] = id
 		}
 	}
+}
+
+// mergeToGlobalMap numbers the queues of m over the map in force, and keeps
+// those numbers as given.
+func mergeToGlobalMap(m map[string]map[string]string) {
+	queueMapMutex.Lock()
+	defer queueMapMutex.Unlock()
+	if ocQueueHwQueueMap == nil {
+		ocQueueHwQueueMap = newQueueNameToIdMap()
+	}
+	if ocQueueGivenIds == nil {
+		ocQueueGivenIds = newQueueNameToIdMap()
+	}
+	qosMergeQueueIds(ocQueueHwQueueMap, m)
+	qosMergeQueueIds(ocQueueGivenIds, m)
+}
+
+// qosGivenQueueIds copies the queue numbers clients gave.
+func qosGivenQueueIds() map[string]map[string]string {
+	queueMapMutex.RLock()
+	defer queueMapMutex.RUnlock()
+	return qosCopyQueueIds(ocQueueGivenIds)
+}
+
+// qosQueueNumberedBefore reports whether a client numbered name before the
+// request in flight, which keeps that number.
+func qosQueueNumberedBefore(inParams XfmrParams, qMapType, name string) bool {
+	if inParams.txCache == nil {
+		return false
+	}
+	v, ok := inParams.txCache.Load(TXCACHE_QUEUE_IDS_BEFORE)
+	if !ok {
+		return false
+	}
+	before, _ := v.(map[string]map[string]string)
+	_, ok = before[qMapType][name]
+	return ok
 }
 
 func isPriorityGroupBufferAllocationProfile(bapName string) bool {
@@ -1690,15 +1765,18 @@ func getQueueToTypeMap(qosObj *ocbinds.OpenconfigQos_Qos) (map[string]string, er
 	return qnameToTypeMap, nil
 }
 
-func prepareQueueNameToIdMap(qosObj *ocbinds.OpenconfigQos_Qos) error {
-	if err := buildQueueNameToIdMap(qosObj); err != nil {
+// prepareQueueNameToIdMap numbers the queues of a request. A restart is a
+// replace of the whole tree, which restates every queue and so forgets the
+// numbers clients gave before.
+func prepareQueueNameToIdMap(qosObj *ocbinds.OpenconfigQos_Qos, oper Operation, restart bool) error {
+	if err := buildQueueNameToIdMap(qosObj, oper, restart); err != nil {
 		return err
 	}
 	qosAddDefaultQueueIds(qosObj)
 	return nil
 }
 
-func buildQueueNameToIdMap(qosObj *ocbinds.OpenconfigQos_Qos) error {
+func buildQueueNameToIdMap(qosObj *ocbinds.OpenconfigQos_Qos, oper Operation, restart bool) error {
 	qm := newQueueNameToIdMap()
 	/*
 	 * Buffer-allocation profiles tell CPU queues from front panel ones. A
@@ -1722,13 +1800,21 @@ func buildQueueNameToIdMap(qosObj *ocbinds.OpenconfigQos_Qos) error {
 	}
 	if idsFound {
 		log.V(lvl.INFO).Infof("Skipping scheduler based derivation, since queue-id's provided")
-		commitToGlobalMap(qm)
+		if restart {
+			commitToGlobalMap(qm)
+		} else {
+			mergeToGlobalMap(qm)
+		}
 		return nil
 	}
 
 	//
-	// Fallback to the scheduler based derivation
+	// Fallback to the scheduler based derivation. An update merges into the
+	// policies in force, so it derives nothing.
 	//
+	if oper == UPDATE {
+		return nil
+	}
 	if qosObj.SchedulerPolicies == nil || qosObj.SchedulerPolicies.SchedulerPolicy == nil || len(qosObj.SchedulerPolicies.SchedulerPolicy) < 1 {
 		log.V(lvl.INFO).Infoln("No scheduler subtree populated")
 		return nil
@@ -1736,18 +1822,24 @@ func buildQueueNameToIdMap(qosObj *ocbinds.OpenconfigQos_Qos) error {
 
 	queueMapMutex.Lock()
 	defer queueMapMutex.Unlock()
-	ocQueueHwQueueMap = newQueueNameToIdMap()
+	if restart {
+		ocQueueGivenIds = newQueueNameToIdMap()
+	}
+	ocQueueHwQueueMap = qosCopyQueueIds(ocQueueGivenIds)
 	cpuSchedName, fpSchedName := findSchedNames(qosObj.SchedulerPolicies)
-	if err := generateOCToHWQueueMap(cpuSchedName, CPU, qosObj.SchedulerPolicies.SchedulerPolicy); err != nil {
+	if err := generateOCToHWQueueMap(cpuSchedName, CPU, qosObj.SchedulerPolicies.SchedulerPolicy, ocQueueGivenIds[CPU]); err != nil {
 		return err
 	}
-	if err := generateOCToHWQueueMap(fpSchedName, FRONT_PANEL, qosObj.SchedulerPolicies.SchedulerPolicy); err != nil {
+	if err := generateOCToHWQueueMap(fpSchedName, FRONT_PANEL, qosObj.SchedulerPolicies.SchedulerPolicy, ocQueueGivenIds[FRONT_PANEL]); err != nil {
 		return err
 	}
 	return nil
 }
 
-func generateOCToHWQueueMap(spName, qMapType string, sp map[string]*ocbinds.OpenconfigQos_Qos_SchedulerPolicies_SchedulerPolicy) error {
+// generateOCToHWQueueMap derives the hardware queue of each input of spName
+// from its sequence. A queue a client numbered keeps its number, and a derived
+// number that a client gave another queue is not taken.
+func generateOCToHWQueueMap(spName, qMapType string, sp map[string]*ocbinds.OpenconfigQos_Qos_SchedulerPolicies_SchedulerPolicy, given map[string]string) error {
 	spObj, ok := sp[spName]
 	if !ok {
 		log.V(lvl.DEBUG).Infoln("YangToDb: No policy object for ", spName)
@@ -1769,6 +1861,10 @@ func generateOCToHWQueueMap(spName, qMapType string, sp map[string]*ocbinds.Open
 		}
 	}
 
+	taken := make(map[string]bool, len(given))
+	for _, id := range given {
+		taken[id] = true
+	}
 	maxSchedNum := getMaxSchedNum(spObj.Schedulers.Scheduler)
 	for seqVal := range spObj.Schedulers.Scheduler {
 		hwQueueID := maxSchedNum - seqVal
@@ -1804,6 +1900,9 @@ func generateOCToHWQueueMap(spName, qMapType string, sp map[string]*ocbinds.Open
 					queueName = *idxObj.Config.Queue
 				}
 				queue_id := strconv.Itoa(int(hwQueueID))
+				if _, ok := given[queueName]; ok || taken[queue_id] {
+					continue
+				}
 				qMap, ok := ocQueueHwQueueMap[qMapType]
 				if !ok {
 					return errors.New("Failed to get qos queue map: " + qMapType)
@@ -1937,7 +2036,7 @@ func qosAddDefaultQueueIds(qosObj *ocbinds.OpenconfigQos_Qos) {
 }
 
 var qos_pre_xfmr PreXfmrFunc = func(inParams XfmrParams) error {
-	if inParams.oper == GET || inParams.oper == DELETE || inParams.oper == UPDATE {
+	if inParams.oper == GET || inParams.oper == DELETE {
 		if ocQueueHwQueueMap != nil {
 			return nil
 		}
@@ -1958,7 +2057,22 @@ var qos_pre_xfmr PreXfmrFunc = func(inParams XfmrParams) error {
 	if err := buildQueueNameToIdMapFromDb(inParams.d); err != nil {
 		return err
 	}
-	if err := prepareQueueNameToIdMap(qosObj); err != nil {
+	/*
+	 * A replace of the whole tree restates every queue, so the map starts
+	 * over. Any other request keeps the numbers earlier requests gave: a
+	 * client may number its queues in one request and send the scheduler
+	 * policy draining them in a later one.
+	 */
+	reqPath, _ := getYangPathFromUri(inParams.requestUri)
+	restart := inParams.oper == REPLACE && reqPath == "/openconfig-qos:qos"
+	var before map[string]map[string]string
+	if !restart {
+		before = qosGivenQueueIds()
+	}
+	if inParams.txCache != nil {
+		inParams.txCache.Store(TXCACHE_QUEUE_IDS_BEFORE, before)
+	}
+	if err := prepareQueueNameToIdMap(qosObj, inParams.oper, restart); err != nil {
 		return err
 	}
 	log.V(lvl.DEBUG).Infof("generated OCToHWQueueMap: %v", ocQueueHwQueueMap)
@@ -1999,6 +2113,7 @@ func buildQueueNameToIdMapFromDb(d *db.DB) error {
 			ocQueueHwQueueMap[qMapType][qName] = qID
 		}
 	}
+	ocQueueGivenIds = qosCopyQueueIds(ocQueueHwQueueMap)
 	return nil
 }
 
