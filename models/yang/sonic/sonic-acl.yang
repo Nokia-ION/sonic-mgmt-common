@@ -224,7 +224,7 @@ module sonic-acl {
 
 				leaf IP_PROTOCOL {
 					type uint8 {
-						range "1|2|6|17|46|47|51|58|103|115";
+						range "1..143";
 					}
 				}
 
