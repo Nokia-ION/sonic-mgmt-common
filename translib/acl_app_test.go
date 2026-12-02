@@ -174,6 +174,18 @@ func Test_AclApp_RuleCounters(t *testing.T) {
 	t.Run("Delete_One_Acl", processDeleteRequest(aclUrl))
 }
 
+func Test_AclApp_IpProtocolNumber(t *testing.T) {
+	aclUrl := "/openconfig-acl:acl/acl-sets/acl-set[name=MyACL5][type=ACL_IPV4]"
+	ruleUrl := aclUrl + "/acl-entries/acl-entry[sequence-id=8]"
+	vrrpRule := `{"sequence-id":8,"config":{"sequence-id":8},"ipv4":{"config":{"protocol":112}},"actions":{"config":{"forwarding-action":"ACCEPT"}}}`
+
+	t.Run("Create_One_Acl_Without_Rule", processSetRequest(aclUrl, oneAclCreateJsonRequest, "POST", false))
+	// VRRP has no IP_PROTOCOL identity and travels as its protocol number.
+	t.Run("Create_Vrrp_Rule", processSetRequest(ruleUrl, vrrpRule, "POST", false))
+	t.Run("Verify_Vrrp_Rule", verifyRuleFields("MyACL5_ACL_IPV4", "RULE_8", map[string]string{"IP_PROTOCOL": "112"}))
+	t.Run("Delete_One_Acl", processDeleteRequest(aclUrl))
+}
+
 func Test_AclApp_ControlPlaneNeedsServices(t *testing.T) {
 	aclUrl := "/openconfig-acl:acl/acl-sets/acl-set[name=MGMT-ACL][type=ACL_IPV4]"
 	noServices := `{"config":{"name":"MGMT-ACL","type":"ACL_IPV4","openconfig-acl-ext:control-plane":true}}`
