@@ -174,6 +174,19 @@ func Test_AclApp_RuleCounters(t *testing.T) {
 	t.Run("Delete_One_Acl", processDeleteRequest(aclUrl))
 }
 
+func Test_AclApp_ControlPlaneNeedsServices(t *testing.T) {
+	aclUrl := "/openconfig-acl:acl/acl-sets/acl-set[name=MGMT-ACL][type=ACL_IPV4]"
+	noServices := `{"config":{"name":"MGMT-ACL","type":"ACL_IPV4","openconfig-acl-ext:control-plane":true}}`
+	withServices := `{"config":{"name":"MGMT-ACL","type":"ACL_IPV4","openconfig-acl-ext:control-plane":true,"openconfig-acl-ext:services":["SSH"]}}`
+	newDescription := `{"config":{"name":"MGMT-ACL","type":"ACL_IPV4","openconfig-acl-ext:control-plane":true,"description":"Management access"}}`
+
+	t.Run("Create_Without_Services", processSetRequestErr(aclUrl, noServices, "POST"))
+	t.Run("Create_With_Services", processSetRequest(aclUrl, withServices, "POST", false))
+	// An update merges into the CTRLPLANE table, which keeps its services.
+	t.Run("Update_Without_Services", processSetRequest(aclUrl, newDescription, "PATCH", false))
+	t.Run("Delete_Acl", processDeleteRequest(aclUrl))
+}
+
 func TestGetAclKeyStr(t *testing.T) {
 	tests := []struct {
 		aclName string

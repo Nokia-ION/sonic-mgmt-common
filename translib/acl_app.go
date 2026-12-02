@@ -452,12 +452,35 @@ func (app *AclApp) translateCRUCommon(d *db.DB, opcode int) ([]db.WatchKeys, err
 	log.Info("translateCRUCommon:acl:path =", app.pathInfo.Template)
 
 	app.convertOCAclsToInternal()
+	if err = app.checkCtrlPlaneServices(d, opcode); err != nil {
+		return keys, err
+	}
 	if err = app.convertOCAclRulesToInternal(d, opcode); err != nil {
 		return keys, err
 	}
 	app.convertOCAclBindingsToInternal()
 
 	return keys, err
+}
+
+// checkCtrlPlaneServices rejects a control-plane ACL set that leaves its
+// CTRLPLANE table with no services: the sonic-acl model requires them, so the
+// table would fail config reload. An update merges into the table, so the
+// services it already holds count.
+func (app *AclApp) checkCtrlPlaneServices(d *db.DB, opcode int) error {
+	for aclKey, aclData := range app.aclTableMap {
+		if aclData.Get(ACL_TYPE) != SONIC_ACL_TYPE_CTRLPLANE || len(aclData.GetList(ACL_SERVICES)) > 0 {
+			continue
+		}
+		if opcode == UPDATE {
+			if existing, err := d.GetEntry(app.aclTs, asKey(aclKey)); err == nil &&
+				len(existing.GetList(ACL_SERVICES)) > 0 {
+				continue
+			}
+		}
+		return tlerr.InvalidArgs("Control-plane ACL set %s needs at least one service", app.aclSetNames[aclKey])
+	}
+	return nil
 }
 
 func (app *AclApp) processCommon(d *db.DB, opcode int) error {
