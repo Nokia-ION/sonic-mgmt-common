@@ -299,6 +299,22 @@ func mapFillDataUtil(xlateParams xlateToParams, isDefaultValueProcessingFlow boo
 	return nil
 }
 
+// sonicTableFillers complete the rows a request on a sonic yang writes to a
+// table, keyed by table name. A sonic yang has no transformer of its own, so
+// this is where a table whose rows need more than the request carries gets it.
+var sonicTableFillers = map[string]func(d *db.DB, oper Operation, rows map[string]db.Value) error{}
+
+func sonicTableFill(d *db.DB, oper Operation, result map[string]map[string]db.Value) error {
+	for tableName, rows := range result {
+		if fill, ok := sonicTableFillers[tableName]; ok && len(rows) > 0 {
+			if err := fill(d, oper, rows); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func sonicYangReqToDbMapCreate(xlateParams xlateToParams) error {
 	/* This function processeses soic yang CRU request and payload to DB format */
 	xfmrLogDebug("About to process uri: \"%v\".", xlateParams.requestUri)
@@ -779,6 +795,14 @@ func dbMapCreate(d *db.DB, ygRoot *ygot.GoStruct, oper Operation, uri string, re
 		} else {
 			resultMap[oper] = make(RedisDbMap)
 			resultMap[oper][db.ConfigDB] = result
+		}
+		if err == nil {
+			// A replace of a single field is written as an update.
+			fillOper := oper
+			if _, ok := resultMap[UPDATE]; ok {
+				fillOper = UPDATE
+			}
+			err = sonicTableFill(d, fillOper, result)
 		}
 	} else {
 		replaceInfo = replaceProcessingInfo{isDeleteForReplace, replaceSubtreeMap, subOpDataMapForReplace, targetHasNonTerminalNode, nil, isNonTblOwnerDefaultValProcess}

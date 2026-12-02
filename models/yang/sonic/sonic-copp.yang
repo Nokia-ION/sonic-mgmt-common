@@ -27,6 +27,11 @@ module sonic-copp {
 		is loaded into CONFIG_DB at boot. Exposing the same two tables here
 		lets the rates be tuned at run time over gNMI.
 
+		The leaves have no defaults. coppmgrd lays a COPP_GROUP row over the
+		group in /etc/sonic/copp_cfg.json field by field, so a default written
+		by translib would override the shipped value. translib instead
+		completes a written row with the values of the group in that file.
+
 		The upstream sonic-copp in sonic-yang-models takes meter_type,
 		policer_color_source and policer_packet_action from sonic-types. Those
 		are inlined here instead of imported, for the same reason sonic-policer
@@ -97,7 +102,6 @@ module sonic-copp {
 
 				leaf queue {
 					type uint32;
-					default 0;
 					description
 						"CPU receive queue number; higher values indicate higher
 						priority.";
@@ -105,7 +109,6 @@ module sonic-copp {
 
 				leaf trap_priority {
 					type uint32;
-					default 0;
 					description
 						"Priority assigned to the trap; higher values are matched
 						first.";
@@ -143,7 +146,6 @@ module sonic-copp {
 
 				leaf cir {
 					type uint64;
-					default 0;
 					description
 						"Committed information rate: the rate at which tokens are
 						added to the primary bucket.";
@@ -157,7 +159,6 @@ module sonic-copp {
 						error-message "cbs must be greater than or equal to cir";
 					}
 					type uint64;
-					default 0;
 					description
 						"Committed burst size: the depth of the primary token
 						bucket.";
@@ -190,7 +191,6 @@ module sonic-copp {
 
 				leaf green_action {
 					type copp_packet_action;
-					default "forward";
 					description
 						"Action for packets classified as green by the policer.";
 				}
@@ -198,14 +198,12 @@ module sonic-copp {
 				leaf yellow_action {
 					when "((current()/../mode = 'sr_tcm') or (current()/../mode = 'tr_tcm'))";
 					type copp_packet_action;
-					default "forward";
 					description
 						"Action for packets classified as yellow by the policer.";
 				}
 
 				leaf red_action {
 					type copp_packet_action;
-					default "forward";
 					description
 						"Action for packets classified as red by the policer.";
 				}
