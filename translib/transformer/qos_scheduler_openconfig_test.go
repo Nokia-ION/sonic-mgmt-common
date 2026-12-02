@@ -54,6 +54,7 @@ import (
 
 	"github.com/Azure/sonic-mgmt-common/translib/db"
 	"github.com/Azure/sonic-mgmt-common/translib/tlerr"
+	"github.com/Azure/sonic-mgmt-common/translib/transformer"
 )
 
 const (
@@ -115,7 +116,7 @@ func qosSchedPolicyJson(name string) string {
 func qosSchedCleanupTbl() map[string]interface{} {
 	schedKeys := map[string]interface{}{}
 	for _, sp := range []string{qosSchedSp, qosSchedSp2} {
-		for _, suffix := range []string{"@0", "@1", "@0@AF4", "@0@NC1", "@1@AF1", "@1@BE0", "@1@BE1"} {
+		for _, suffix := range []string{"@0", "@1", "@0@AF4", "@0@NC1", "@0@BE1", "@1@AF1", "@1@BE0", "@1@BE1"} {
 			schedKeys[sp+suffix] = ""
 		}
 	}
@@ -851,6 +852,83 @@ func Test_qos_sched_port_shaper_one_per_policy(t *testing.T) {
 	for _, seq := range []string{"0", "1"} {
 		t.Run("Verify no shaper "+seq,
 			verifyDbResult(rclient, "SCHEDULER|"+qosSchedSp+"@"+seq, map[string]interface{}{}, false))
+	}
+
+	t.Log("\n\n+++++++++++++ Done ++++++++++++")
+}
+
+// qosSchedSharedRatePolicyJson is a policy whose one sequence caps the high and
+// the low queue together.
+func qosSchedSharedRatePolicyJson(name string) string {
+	return `{"openconfig-qos:scheduler-policy":[{
+		"name":"` + name + `",
+		"config":{"name":"` + name + `"},
+		"schedulers":{"scheduler":[{
+			"sequence":0,
+			"config":{"sequence":0,"type":"TWO_RATE_THREE_COLOR"},
+			"inputs":{"input":[
+				{"id":"` + qosSchedQueueHi + `","config":{"id":"` + qosSchedQueueHi + `","input-type":"QUEUE","queue":"` + qosSchedQueueHi + `"}},
+				{"id":"` + qosSchedQueueLo + `","config":{"id":"` + qosSchedQueueLo + `","input-type":"QUEUE","queue":"` + qosSchedQueueLo + `"}}]},
+			"two-rate-three-color":{"config":{"cir":"1000000000","pir":"2000000000","bc":100000,"be":100000}}
+		}]}
+	}]}`
+}
+
+// Test_qos_sched_keeps_queue_ids_given_earlier covers a client numbering its
+// queues in one request and replacing a scheduler policy draining them in a
+// later one, as featureprofiles does. Neither a policy with a sequence of
+// several inputs, which leaves its queues to their default ids, nor one
+// whose sequences would derive other ids renumbers them.
+func Test_qos_sched_keeps_queue_ids_given_earlier(t *testing.T) {
+	transformer.TestingQosClearState()
+	defer transformer.TestingQosClearState()
+	defer qosSchedSetup()()
+
+	t.Log("\n\n+++++++++++++ An update numbers the queues ++++++++++++")
+	t.Run("Number queues",
+		processSetRequest("/openconfig-qos:qos/queues", `{"openconfig-qos:queues":{"queue":[
+			{"name":"`+qosSchedQueueHi+`","config":{"name":"`+qosSchedQueueHi+`","queue-id":6}},
+			{"name":"`+qosSchedQueueLo+`","config":{"name":"`+qosSchedQueueLo+`","queue-id":1}}]}}`, "PATCH", false, nil))
+	time.Sleep(1 * time.Second)
+	t.Run("Get queue id",
+		processGetRequest("/openconfig-qos:qos/queues/queue[name="+qosSchedQueueLo+"]/config", nil,
+			`{"openconfig-qos:config":{"name":"`+qosSchedQueueLo+`","queue-id":1}}`, false))
+
+	t.Log("\n\n+++++++++++++ A shared rate policy keeps them ++++++++++++")
+	t.Run("Replace policy "+qosSchedSp,
+		processSetRequest(qosSchedPolicyUrl+"/scheduler-policy[name="+qosSchedSp+"]",
+			qosSchedSharedRatePolicyJson(qosSchedSp), "PUT", false, nil))
+	time.Sleep(1 * time.Second)
+	t.Run("Bind policy "+qosSchedSp,
+		processSetRequest(qosSchedEgressBindUrl(qosSchedIntf),
+			`{"config":{"name":"`+qosSchedSp+`"}}`, "PATCH", false, nil))
+	time.Sleep(1 * time.Second)
+	for id, qid := range map[string]string{qosSchedQueueHi: "6", qosSchedQueueLo: "1"} {
+		expected_map := map[string]interface{}{"QUEUE": map[string]interface{}{
+			qosSchedIntf + "|" + qid: map[string]interface{}{"scheduler": qosSchedSp + "@0@" + id}}}
+		t.Run("Verify "+id+" on queue "+qid,
+			verifyDbResult(rclient, "QUEUE|"+qosSchedIntf+"|"+qid, expected_map, false))
+	}
+	t.Run("Verify nothing on the default queue of "+qosSchedQueueLo,
+		verifyDbResult(rclient, "QUEUE|"+qosSchedIntf+"|0", map[string]interface{}{}, false))
+	t.Run("Get queue id after the policy",
+		processGetRequest("/openconfig-qos:qos/queues/queue[name="+qosSchedQueueLo+"]/config", nil,
+			`{"openconfig-qos:config":{"name":"`+qosSchedQueueLo+`","queue-id":1}}`, false))
+
+	t.Log("\n\n+++++++++++++ A policy deriving other ids keeps them ++++++++++++")
+	t.Run("Replace policy "+qosSchedSp2,
+		processSetRequest(qosSchedPolicyUrl+"/scheduler-policy[name="+qosSchedSp2+"]",
+			qosSchedPolicyJson(qosSchedSp2), "PUT", false, nil))
+	time.Sleep(1 * time.Second)
+	t.Run("Bind policy "+qosSchedSp2,
+		processSetRequest(qosSchedEgressBindUrl(qosSchedIntf2),
+			`{"config":{"name":"`+qosSchedSp2+`"}}`, "PATCH", false, nil))
+	time.Sleep(1 * time.Second)
+	for seq, qid := range map[string]string{"0": "6", "1": "1"} {
+		expected_map := map[string]interface{}{"QUEUE": map[string]interface{}{
+			qosSchedIntf2 + "|" + qid: map[string]interface{}{"scheduler": qosSchedSp2 + "@" + seq}}}
+		t.Run("Verify sequence "+seq+" on queue "+qid,
+			verifyDbResult(rclient, "QUEUE|"+qosSchedIntf2+"|"+qid, expected_map, false))
 	}
 
 	t.Log("\n\n+++++++++++++ Done ++++++++++++")

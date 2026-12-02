@@ -779,7 +779,8 @@ var YangToDb_qos_scheduler_policy_xfmr SubTreeXfmrYangToDb = func(inParams XfmrP
 				if !ok {
 					return nil, fmt.Errorf("Mismatch in oc queue (%v) to hw queue mapping (%v) for queue (%v)", queueId, qMap, queueName)
 				}
-				if inParams.oper == REPLACE && len(sortedIds) == 1 && !qosQueueIdInRequest(qosObj, queueName) {
+				if inParams.oper == REPLACE && len(sortedIds) == 1 && !qosQueueIdInRequest(qosObj, queueName) &&
+					!qosQueueNumberedBefore(inParams, qMapType, queueName) {
 					hwQueueId := strconv.Itoa(int(maxSchedNum - seqVal))
 					if queueId != hwQueueId {
 						return nil, fmt.Errorf("Failed consistent config check for oc queue (%v) to hw queue mapping (%v) for queue (%v), map (%v)", queueId, hwQueueId, queueName, qMap)
