@@ -49,6 +49,9 @@ SONICYANG_IMPORTS += sonic-control-plane-acl.yang
 # QoS tree writes. Only translib writes them.
 SONICYANG_IMPORTS += sonic-queue-name-id-map.yang
 SONICYANG_IMPORTS += sonic-umf-queue.yang
+# QUEUE_TO_BUF_PROFILE_MAP, which maps the queues of a buffer allocation profile
+# to their BUFFER_PROFILE. Only translib writes it.
+SONICYANG_IMPORTS += sonic-queue-buf-profile-map.yang
 
 # BGP global OC mapping uses CONFIG_DB:BGP_GLOBALS|<vrf>.
 # Import BGP and routing-policy SONiC YANGs so CVL schema contains
