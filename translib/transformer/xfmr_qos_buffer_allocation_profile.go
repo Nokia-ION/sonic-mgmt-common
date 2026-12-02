@@ -3,6 +3,7 @@ package transformer
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -310,6 +311,51 @@ func QosBufferAllocationProfileDeleteByName(inParams XfmrParams, name string) (m
 	return resMap, nil
 }
 
+// egressBufferPool returns the BUFFER_POOL the queue buffer profiles draw from.
+// BUFFER_PROFILE pool is a reference the sonic-buffer-profile model checks on
+// config reload, so a profile cannot name a pool the switch does not have.
+func egressBufferPool(d *db.DB) (string, error) {
+	pools := make(map[string]string)
+	if d != nil {
+		ts := &db.TableSpec{Name: "BUFFER_POOL"}
+		keys, _ := d.GetKeys(ts)
+		for _, key := range keys {
+			entry, err := d.GetEntry(ts, key)
+			if err != nil {
+				continue
+			}
+			pools[key.Get(0)] = entry.Get("type")
+		}
+	}
+	return pickEgressBufferPool(pools)
+}
+
+// pickEgressBufferPool chooses the egress pool from pools, a map of BUFFER_POOL
+// name to type: default_egress, then egress_lossy_pool, as the queues of a
+// buffer allocation profile are lossy, then the only egress pool.
+func pickEgressBufferPool(pools map[string]string) (string, error) {
+	var egress []string
+	for name, poolType := range pools {
+		if poolType == "egress" {
+			egress = append(egress, name)
+		}
+	}
+	for _, name := range []string{"default_egress", "egress_lossy_pool"} {
+		if pools[name] == "egress" {
+			return name, nil
+		}
+	}
+	if len(egress) == 1 {
+		return egress[0], nil
+	}
+	if len(egress) == 0 {
+		return "", tlerr.InvalidArgs("No egress buffer pool is configured in BUFFER_POOL for the buffer allocation profile")
+	}
+	sort.Strings(egress)
+	return "", tlerr.InvalidArgs("Several egress buffer pools are configured in BUFFER_POOL (%s); name one default_egress or egress_lossy_pool",
+		strings.Join(egress, ", "))
+}
+
 var YangToDb_qos_buffer_allocation_profile_xfmr SubTreeXfmrYangToDb = func(inParams XfmrParams) (map[string]map[string]db.Value, error) {
 	resMap := make(map[string]map[string]db.Value)
 	if inParams.oper == DELETE {
@@ -345,6 +391,10 @@ var YangToDb_qos_buffer_allocation_profile_xfmr SubTreeXfmrYangToDb = func(inPar
 	}
 
 	if (inParams.oper == CREATE) || (inParams.oper == REPLACE) || (inParams.oper == UPDATE) {
+		poolName, err := egressBufferPool(inParams.d)
+		if err != nil {
+			return nil, err
+		}
 		bufferProfileTblMap := make(map[string]db.Value)
 		bufferQueueTblMap := make(map[string]db.Value)
 		queueToBufferProfileMap := make(map[string]db.Value)
@@ -360,8 +410,6 @@ var YangToDb_qos_buffer_allocation_profile_xfmr SubTreeXfmrYangToDb = func(inPar
 				continue
 			}
 
-			// Provide a default (from the default configuration)
-			poolName := "default_egress"
 			bufferProfileVal.Field["pool"] = poolName
 			bufferProfileKey += "." + poolName
 
