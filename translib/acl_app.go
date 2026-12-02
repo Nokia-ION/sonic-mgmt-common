@@ -30,6 +30,7 @@ import (
 	"github.com/Azure/sonic-mgmt-common/translib/ocbinds"
 	"github.com/Azure/sonic-mgmt-common/translib/path"
 	"github.com/Azure/sonic-mgmt-common/translib/tlerr"
+	"github.com/Azure/sonic-mgmt-common/translib/transformer"
 
 	log "github.com/golang/glog"
 	"github.com/openconfig/gnmi/proto/gnmi"
@@ -1616,8 +1617,11 @@ func (app *AclApp) convertOCAclRulesToInternal(d *db.DB, opcode int) error {
 					}
 				}
 
+				// A table bound under /system/control-plane-traffic filters
+				// every packet its ports receive, so a default deny there
+				// would drop the transit traffic as well.
 				yangPathStr, _ := getYangPathFromUri(app.pathInfo.Path)
-				if !isControlPlane && yangPathStr != "/openconfig-acl:acl/acl-sets/acl-set/acl-entries" && yangPathStr != "/openconfig-acl:acl/acl-sets/acl-set/acl-entries/acl-entry" {
+				if !isControlPlane && !transformer.ControlPlaneAclBound(d, aclKey) && yangPathStr != "/openconfig-acl:acl/acl-sets/acl-set/acl-entries" && yangPathStr != "/openconfig-acl:acl/acl-sets/acl-set/acl-entries/acl-entry" {
 					app.createDefaultDenyAclRule(d, aclKey, app.ruleTableMap[aclKey])
 				}
 			}
@@ -2614,6 +2618,9 @@ func (app *AclApp) setAclBindDataInConfigDb(d *db.DB, aclData map[string]db.Valu
 		dbAcl, err := d.GetEntry(app.aclTs, db.Key{Comp: []string{aclKey}})
 		if err != nil {
 			return err
+		}
+		if len(aclInfo.GetList("ports")) > 0 && transformer.ControlPlaneAclBound(d, aclKey) {
+			return tlerr.NotSupported("ACL set %s is bound to the control plane, where it lets the traffic its rules do not match through, so it cannot also be bound to an interface; use a separate ACL set", aclKey)
 		}
 		if REPLACE == opcode {
 			dbAcl.SetList("ports", aclInfo.GetList("ports"))
