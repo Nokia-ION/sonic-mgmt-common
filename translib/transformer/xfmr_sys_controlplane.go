@@ -20,6 +20,7 @@ package transformer
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/Azure/sonic-mgmt-common/translib/db"
@@ -53,6 +54,23 @@ const (
 	// data-plane types but has a different backend, so an ACL set cannot be
 	// both that and a hardware-programmed control-plane ACL.
 	cpAclTypeCtrlPlane = "CTRLPLANE"
+
+	cpAclRuleTable = "ACL_RULE"
+
+	// acl_app.go gives a data-plane ACL table a lowest-priority rule that
+	// drops whatever its other rules leave unmatched. On the ports of a
+	// control-plane binding that would drop the transit traffic too, since
+	// the ingress ACL sees every packet the port receives, so a bound table
+	// goes without it.
+	cpAclDefaultRule = "DEFAULT_RULE"
+	cpAclRulePrefix  = "RULE_"
+
+	// ACL_COUNTER_RULE_MAP in COUNTERS_DB maps "<acl table>:<rule>" to the
+	// counter object whose packets and bytes COUNTERS:<oid> holds.
+	cpAclCounterRuleMap = "ACL_COUNTER_RULE_MAP"
+	cpAclCountersTable  = "COUNTERS"
+	cpAclCounterPackets = "SAI_ACL_COUNTER_ATTR_PACKETS"
+	cpAclCounterBytes   = "SAI_ACL_COUNTER_ATTR_BYTES"
 )
 
 // cpAclOcToSonicType maps an OpenConfig ACL type to the CONFIG_DB ACL_TABLE
@@ -93,6 +111,12 @@ var Subscribe_cp_acl_xfmr = func(inParams XfmrSubscInParams) (XfmrSubscOutParams
 	result.dbDataMap[db.ConfigDB] = map[string]map[string]map[string]string{
 		cpAclBindTable: {aclKey: {}},
 		cpAclTable:     {aclKey: {}},
+	}
+	// The rule counters change on every poll and their keys are counter
+	// object ids, so they can only be sampled.
+	if strings.Contains(inParams.uri, "/acl-entries") {
+		result.onChange = OnchangeDisable
+		result.nOpts = &notificationOpts{pType: Sample}
 	}
 	return result, nil
 }
@@ -211,6 +235,66 @@ func cpAclEffectiveBind(d *db.DB, aclKey string) []string {
 	return effective
 }
 
+// ControlPlaneAclBound reports whether an ACL table is bound to the control
+// plane, for acl_app.go, which must then neither add the default rule nor bind
+// the table to an interface itself.
+func ControlPlaneAclBound(d *db.DB, aclKey string) bool {
+	return len(cpAclEffectiveBind(d, aclKey)) > 0
+}
+
+// cpAclRuleNames returns the names of the ACL_RULE entries of an ACL table.
+func cpAclRuleNames(d *db.DB, aclKey string) []string {
+	if d == nil {
+		return nil
+	}
+	keys, err := d.GetKeysPattern(&db.TableSpec{Name: cpAclRuleTable}, db.Key{Comp: []string{aclKey, "*"}})
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, k := range keys {
+		if len(k.Comp) == 2 && k.Comp[0] == aclKey {
+			names = append(names, k.Comp[1])
+		}
+	}
+	return names
+}
+
+func cpAclDefaultRuleKey(aclKey string) string {
+	return aclKey + "|" + cpAclDefaultRule
+}
+
+// cpAclDropDefaultRule takes the default rule out of a table being bound.
+func cpAclDropDefaultRule(inParams XfmrParams, d *db.DB, aclKey string) {
+	if _, ok := cpAclGetEntry(d, cpAclRuleTable, cpAclDefaultRuleKey(aclKey)); ok {
+		cpAclStageDelete(inParams, cpAclRuleTable, cpAclDefaultRuleKey(aclKey), cpAclNewValue())
+	}
+}
+
+// cpAclRestoreDefaultRule puts back the default rule once a table is no longer
+// bound to the control plane, as acl_app.go would have written it. A table
+// without rules is left alone: acl_app.go adds the rule with the first ones.
+func cpAclRestoreDefaultRule(inParams XfmrParams, res_map map[string]map[string]db.Value, d *db.DB, aclKey string, aclEntry db.Value) {
+	if _, ok := cpAclSonicToOcType[aclEntry.Get(cpAclTypeField)]; !ok {
+		return
+	}
+	hasRules := false
+	for _, name := range cpAclRuleNames(d, aclKey) {
+		if name == cpAclDefaultRule {
+			return
+		}
+		hasRules = true
+	}
+	if !hasRules {
+		return
+	}
+	val := cpAclNewValue()
+	val.Field["PRIORITY"] = "1"
+	val.Field["PACKET_ACTION"] = "DROP"
+	val.Field["IP_TYPE"] = "ANY"
+	cpAclEmitWrite(inParams, res_map, cpAclRuleTable, cpAclDefaultRuleKey(aclKey), val)
+}
+
 // cpAclRequestedBind pulls the bind-interfaces of the acl-set being written out
 // of the request. The leaf-list is the payload of the binding.
 func cpAclRequestedBind(inParams XfmrParams, setName string, ocType string) ([]string, bool) {
@@ -308,9 +392,23 @@ func cpAclStageDelete(inParams XfmrParams, table string, key string, val db.Valu
 	delMap[table][key] = val
 }
 
-// cpAclEmitWrite records something to be written, which only a request that
-// writes ever does: a delete withdraws by naming what to remove instead.
+// cpAclEmitWrite records something to be written. On a write request it goes
+// in res_map; a delete request writes only the default rule it restores, and
+// that has to ride on an UPDATE sub-operation.
 func cpAclEmitWrite(inParams XfmrParams, res_map map[string]map[string]db.Value, table string, key string, val db.Value) {
+	if inParams.oper == DELETE {
+		if inParams.subOpDataMap == nil {
+			return
+		}
+		if inParams.subOpDataMap[UPDATE] == nil {
+			subOpMap := make(map[db.DBNum]map[string]map[string]db.Value)
+			inParams.subOpDataMap[UPDATE] = &subOpMap
+		}
+		if (*inParams.subOpDataMap[UPDATE])[db.ConfigDB] == nil {
+			(*inParams.subOpDataMap[UPDATE])[db.ConfigDB] = make(map[string]map[string]db.Value)
+		}
+		res_map = (*inParams.subOpDataMap[UPDATE])[db.ConfigDB]
+	}
 	if res_map[table] == nil {
 		res_map[table] = make(map[string]db.Value)
 	}
@@ -449,16 +547,12 @@ var YangToDb_cp_acl_xfmr SubTreeXfmrYangToDb = func(inParams XfmrParams) (map[st
 			}
 		}
 
-		// An ACL set has a single ports leaf-list covering all of its
-		// bindings, so there is nowhere to record that an interface was bound
-		// both here and through /openconfig-acl:acl/interfaces. Taking a share
-		// of one silently would leave a withdrawal here no way to tell whether
-		// the interface is still wanted, and it would be unbound from hardware
-		// while the other binding still expects it. Refusing says so at the
-		// point the ambiguity would be created.
-		if shared := cpAclIntersect(requested, cpAclSubtract(existingPorts, recorded)); len(shared) > 0 {
+		// A data-plane binding drops what the rules leave unmatched and a
+		// control-plane binding must let it through, and an ACL table has one
+		// set of rules for all of its ports, so it cannot serve both.
+		if dataPlane := cpAclSubtract(existingPorts, recorded); len(dataPlane) > 0 {
 			return res_map, tlerr.NotSupported(
-				"Interface %s is already bound to ACL set %s through /openconfig-acl:acl/interfaces, and an ACL set cannot be bound to the same interface twice; remove that binding or use a separate ACL set", shared[0], aclKey)
+				"ACL set %s is bound to interface %s through /openconfig-acl:acl/interfaces, where it drops the traffic its rules do not match; a control-plane ACL must let transit traffic through, so it cannot share the ACL set; use a separate ACL set", aclKey, dataPlane[0])
 		}
 
 		add = requested
@@ -528,6 +622,9 @@ var YangToDb_cp_acl_xfmr SubTreeXfmrYangToDb = func(inParams XfmrParams) (map[st
 		if len(aclVal.Field) > 0 {
 			cpAclEmitRemove(inParams, res_map, cpAclTable, aclKey, aclVal)
 		}
+		if len(cpAclIntersect(newRecorded, remaining)) == 0 {
+			cpAclRestoreDefaultRule(inParams, res_map, d, aclKey, aclEntry)
+		}
 		log.Infof("YangToDb_cp_acl_xfmr: %s oper %v recorded %v withdrawn %v remaining %v",
 			aclKey, inParams.oper, newRecorded, withdraw, remaining)
 		return res_map, nil
@@ -543,6 +640,7 @@ var YangToDb_cp_acl_xfmr SubTreeXfmrYangToDb = func(inParams XfmrParams) (map[st
 		aclVal.Field[cpAclPortsField+"@"] = ""
 		aclVal.Field[cpAclStageField] = ""
 		cpAclEmitRemove(inParams, res_map, cpAclTable, aclKey, aclVal)
+		cpAclRestoreDefaultRule(inParams, res_map, d, aclKey, aclEntry)
 		return res_map, nil
 	}
 
@@ -562,6 +660,7 @@ var YangToDb_cp_acl_xfmr SubTreeXfmrYangToDb = func(inParams XfmrParams) (map[st
 	aclVal.Field[cpAclStageField] = cpAclStage
 	aclVal.SetList(cpAclPortsField, newPorts)
 	cpAclEmitWrite(inParams, res_map, cpAclTable, aclKey, aclVal)
+	cpAclDropDefaultRule(inParams, d, aclKey)
 
 	log.Infof("YangToDb_cp_acl_xfmr: %s oper %v recorded %v ports %v", aclKey, inParams.oper, newRecorded, newPorts)
 	return res_map, nil
@@ -654,10 +753,54 @@ var DbToYang_cp_acl_xfmr SubTreeXfmrDbToYang = func(inParams XfmrParams) error {
 				Type:           typeVal,
 				BindInterfaces: bound,
 			},
+			AclEntries: cpAclEntries(d, inParams.dbs[db.CountersDB], aclKey),
 		}
 	}
 
 	return nil
+}
+
+// cpAclEntries reports the hit counters of a bound table's rules. A counter
+// that is not there, before the first poll or with ACL counter polling off,
+// reads as zero, as it does under /openconfig-acl:acl.
+func cpAclEntries(d *db.DB, countersDb *db.DB, aclKey string) *ocbinds.OpenconfigSystem_System_ControlPlaneTraffic_Ingress_Acl_AclSet_AclEntries {
+	entries := &ocbinds.OpenconfigSystem_System_ControlPlaneTraffic_Ingress_Acl_AclSet_AclEntries{
+		AclEntry: make(map[uint32]*ocbinds.OpenconfigSystem_System_ControlPlaneTraffic_Ingress_Acl_AclSet_AclEntries_AclEntry),
+	}
+
+	var oids db.Value
+	if countersDb != nil {
+		oids, _ = countersDb.GetMapAll(&db.TableSpec{Name: cpAclCounterRuleMap})
+	}
+
+	for _, name := range cpAclRuleNames(d, aclKey) {
+		if !strings.HasPrefix(name, cpAclRulePrefix) {
+			continue
+		}
+		seq, err := strconv.ParseUint(strings.TrimPrefix(name, cpAclRulePrefix), 10, 32)
+		if err != nil {
+			continue
+		}
+
+		var pkts, octets uint64
+		if oid := oids.Get(aclKey + ":" + name); oid != "" {
+			if c, err := countersDb.GetEntry(&db.TableSpec{Name: cpAclCountersTable}, db.Key{Comp: []string{oid}}); err == nil {
+				pkts, _ = strconv.ParseUint(c.Get(cpAclCounterPackets), 10, 64)
+				octets, _ = strconv.ParseUint(c.Get(cpAclCounterBytes), 10, 64)
+			}
+		}
+
+		id := uint32(seq)
+		entries.AclEntry[id] = &ocbinds.OpenconfigSystem_System_ControlPlaneTraffic_Ingress_Acl_AclSet_AclEntries_AclEntry{
+			SequenceId: ygot.Uint32(id),
+			State: &ocbinds.OpenconfigSystem_System_ControlPlaneTraffic_Ingress_Acl_AclSet_AclEntries_AclEntry_State{
+				SequenceId:     ygot.Uint32(id),
+				MatchedPackets: ygot.Uint64(pkts),
+				MatchedOctets:  ygot.Uint64(octets),
+			},
+		}
+	}
+	return entries
 }
 
 // cpAclOcTypeEnum resolves an OpenConfig ACL type name to its ygot enumeration.
