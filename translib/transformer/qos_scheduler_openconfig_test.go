@@ -856,6 +856,57 @@ func Test_qos_sched_port_shaper_one_per_policy(t *testing.T) {
 	t.Log("\n\n+++++++++++++ Done ++++++++++++")
 }
 
+// qosSchedOneInputPolicyJson is a policy with one weighted scheduler on queue 0,
+// with the given weight and rate subtree.
+func qosSchedOneInputPolicyJson(name, weight, rateJson string) string {
+	return `{"openconfig-qos:scheduler-policy":[{
+		"name":"` + name + `",
+		"config":{"name":"` + name + `"},
+		"schedulers":{"scheduler":[{
+			"sequence":1,
+			"config":{"sequence":1,"type":"TWO_RATE_THREE_COLOR"},
+			"inputs":{"input":[{"id":"` + qosSchedQueueLo + `",
+				"config":{"id":"` + qosSchedQueueLo + `","input-type":"QUEUE","weight":"` + weight + `"}}]},
+			"two-rate-three-color":{"config":` + rateJson + `}
+		}]}
+	}]}`
+}
+
+// Test_qos_sched_rejects_what_config_reload_refuses covers the weights and
+// burst sizes the sonic-scheduler model refuses, which would otherwise be
+// written and then fail config reload once saved.
+func Test_qos_sched_rejects_what_config_reload_refuses(t *testing.T) {
+	defer qosSchedSetup()()
+
+	rates := `{"cir":"400000000","pir":"800000000"}`
+	tests := []struct {
+		name    string
+		weight  string
+		rate    string
+		wantErr error
+	}{
+		{"weight 0", "0", rates, tlerr.InvalidArgs("Scheduler policy %v sequence %v input %v: weight %v is out of range 1..100",
+			qosSchedSp, "1", qosSchedQueueLo, "0")},
+		{"weight 101", "101", rates, tlerr.InvalidArgs("Scheduler policy %v sequence %v input %v: weight %v is out of range 1..100",
+			qosSchedSp, "1", qosSchedQueueLo, "101")},
+		{"bc without cir", "10", `{"pir":"800000000","bc":10000}`,
+			tlerr.InvalidArgs("Scheduler policy %v: the committed burst size needs a committed rate", qosSchedSp)},
+		{"be without pir", "10", `{"cir":"400000000","bc":10000,"be":20000}`,
+			tlerr.InvalidArgs("Scheduler policy %v: the excess burst size needs a peak rate", qosSchedSp)},
+		{"be below bc", "10", `{"cir":"400000000","pir":"800000000","bc":20000,"be":10000}`,
+			tlerr.InvalidArgs("Scheduler policy %v: the excess burst size %v is below the committed burst size %v",
+				qosSchedSp, uint64(10000), uint64(20000))},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, processSetRequest(qosSchedPolicyUrl,
+			qosSchedOneInputPolicyJson(qosSchedSp, tc.weight, tc.rate), "PUT", true, tc.wantErr))
+		t.Run("Verify no scheduler after "+tc.name,
+			verifyDbResult(rclient, "SCHEDULER|"+qosSchedSp+"@1", map[string]interface{}{}, false))
+	}
+
+	t.Log("\n\n+++++++++++++ Done ++++++++++++")
+}
+
 // Test_qos_replace_empties_bound_policy covers a replace of /qos that keeps a
 // bound interface but no longer gives its policy any scheduler, as a test
 // starting over on a box configured by an earlier run does. The schedulers go,

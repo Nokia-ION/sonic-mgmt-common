@@ -395,8 +395,40 @@ func qosSchedSeqValues(inParams XfmrParams, spName string,
 	case schedType == ocbinds.OpenconfigQosTypes_QOS_SCHEDULER_TYPE_ONE_RATE_TWO_COLOR:
 		return nil, errors.New("Type is oneRateTwoColor but the config subtree is empty")
 	}
+	if err := qosSchedCheckBursts(inParams, spName, fields, prev); err != nil {
+		return nil, err
+	}
 	log.V(lvl.DEBUG).Infof("qosSchedSeqValues: %v: %v", spName, fields)
 	return fields, nil
+}
+
+// qosSchedCheckBursts rejects the burst sizes the sonic-scheduler model refuses
+// on config reload: a cbs needs a cir, and a pbs needs a pir and cannot be below
+// the cbs. An update merges into prev, so the values prev holds count.
+func qosSchedCheckBursts(inParams XfmrParams, spName string, fields map[string]string, prev *qosSchedRow) error {
+	merged := func(field string) (uint64, bool) {
+		v, ok := fields[field]
+		if !ok && prev != nil && inParams.oper != REPLACE {
+			v = prev.get(field)
+		}
+		n, err := strconv.ParseUint(v, 10, 64)
+		return n, err == nil
+	}
+	cir, _ := merged("cir")
+	pir, _ := merged("pir")
+	cbs, hasCbs := merged("cbs")
+	pbs, hasPbs := merged("pbs")
+	if hasCbs && cir == 0 {
+		return tlerr.InvalidArgs("Scheduler policy %v: the committed burst size needs a committed rate", spName)
+	}
+	if hasPbs && pir == 0 {
+		return tlerr.InvalidArgs("Scheduler policy %v: the excess burst size needs a peak rate", spName)
+	}
+	if hasCbs && hasPbs && pbs < cbs {
+		return tlerr.InvalidArgs("Scheduler policy %v: the excess burst size %v is below the committed burst size %v",
+			spName, pbs, cbs)
+	}
+	return nil
 }
 
 var YangToDb_qos_scheduler_policy_xfmr SubTreeXfmrYangToDb = func(inParams XfmrParams) (map[string]map[string]db.Value, error) {
@@ -709,8 +741,9 @@ var YangToDb_qos_scheduler_policy_xfmr SubTreeXfmrYangToDb = func(inParams XfmrP
 				strict := schedVal.Field["type"] == "STRICT"
 				delete(schedVal.Field, "weight")
 				if w, ok := umfVal.Field["weight"]; ok && !strict {
-					if wv, err := strconv.ParseUint(w, 10, 64); err != nil || wv > 255 {
-						return nil, tlerr.InvalidArgs("Scheduler policy %v sequence %v input %v: weight %v is out of range 0..255",
+					// The sonic-scheduler model takes a weight of 1 to 100.
+					if wv, err := strconv.ParseUint(w, 10, 64); err != nil || wv < 1 || wv > 100 {
+						return nil, tlerr.InvalidArgs("Scheduler policy %v sequence %v input %v: weight %v is out of range 1..100",
 							spName, seq, id, w)
 					}
 					schedVal.Field["weight"] = w
