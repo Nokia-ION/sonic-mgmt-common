@@ -19,6 +19,7 @@
 package translib
 
 import (
+	"fmt"
 	"reflect"
 	"strconv"
 	"strings"
@@ -483,14 +484,22 @@ func portNumRangeToDb(port string) (string, error) {
 		return "", tlerr.InvalidArgs("ANY cannot be used in a port set; omit the port set to match any port")
 	}
 
-	lo, hi, isRange := strings.Cut(port, "..")
-	if !isRange {
-		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+	if !strings.Contains(port, "..") {
+		portNum, err := strconv.ParseUint(port, 10, 16)
+		if err != nil {
 			return "", tlerr.InvalidArgs("Invalid port %s", port)
 		}
-		return port, nil
+		return strconv.FormatUint(portNum, 10), nil
 	}
+	return l4PortRangeToDb(port)
+}
 
+// l4PortRangeToDb converts an openconfig "<lo>..<hi>" port range into the
+// "<lo>-<hi>" form of an ACL_RULE L4 port range. The bounds are written without
+// leading zeros and the range cannot start at port 0: the sonic-acl model that
+// config reload validates against takes neither.
+func l4PortRangeToDb(port string) (string, error) {
+	lo, hi, _ := strings.Cut(port, "..")
 	loNum, err := strconv.ParseUint(lo, 10, 16)
 	if err != nil {
 		return "", tlerr.InvalidArgs("Invalid lower port %s in range %s", lo, port)
@@ -502,8 +511,11 @@ func portNumRangeToDb(port string) (string, error) {
 	if loNum > hiNum {
 		return "", tlerr.InvalidArgs("Invalid port range %s; lower port is greater than upper port", port)
 	}
+	if loNum == 0 {
+		return "", tlerr.InvalidArgs("Invalid port range %s; a range starts at port 1 or above", port)
+	}
 
-	return lo + "-" + hi, nil
+	return fmt.Sprintf("%d-%d", loNum, hiNum), nil
 }
 
 // portNumRangeFromDb is the inverse of portNumRangeToDb.

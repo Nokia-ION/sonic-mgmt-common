@@ -58,10 +58,13 @@ func Test_PortNumRangeToDb(t *testing.T) {
 		{port: "65535", want: "65535"},
 		{port: "734..1733", want: "734-1733"},
 		{port: "1024..1024", want: "1024-1024"},
+		{port: "080", want: "80"},
+		{port: "0080..0090", want: "80-90"},
 		// A port set narrows the match, so a wildcard has no meaning in one.
 		{port: "ANY", wantErr: true},
 		{port: "65536", wantErr: true},
 		{port: "1733..734", wantErr: true},
+		{port: "0..1023", wantErr: true},
 		{port: "734..", wantErr: true},
 		{port: "http", wantErr: true},
 	}
@@ -74,6 +77,34 @@ func Test_PortNumRangeToDb(t *testing.T) {
 			}
 			if err == nil && got != tc.want {
 				t.Errorf("portNumRangeToDb(%q) = %q, want %q", tc.port, got, tc.want)
+			}
+		})
+	}
+}
+
+func Test_L4PortRangeToDb(t *testing.T) {
+	tests := []struct {
+		port    string
+		want    string
+		wantErr bool
+	}{
+		{port: "801..811", want: "801-811"},
+		{port: "1..65535", want: "1-65535"},
+		{port: "01..0811", want: "1-811"},
+		// The ACL_RULE range of the sonic-acl model cannot start at port 0.
+		{port: "0..1023", wantErr: true},
+		{port: "811..801", wantErr: true},
+		{port: "801..65536", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.port, func(t *testing.T) {
+			got, err := l4PortRangeToDb(tc.port)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("l4PortRangeToDb(%q) error = %v, wantErr %v", tc.port, err, tc.wantErr)
+			}
+			if err == nil && got != tc.want {
+				t.Errorf("l4PortRangeToDb(%q) = %q, want %q", tc.port, got, tc.want)
 			}
 		})
 	}
