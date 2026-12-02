@@ -42,6 +42,9 @@ SONICYANG_IMPORTS += sonic-qos-umf-scheduler.yang
 SONICYANG_IMPORTS += sonic-qos-umf-wred-profile.yang
 SONICYANG_IMPORTS += sonic-tc-dot1p-map.yang
 SONICYANG_IMPORTS += sonic-tc-uc-mc-queue-map.yang
+# CONTROL_PLANE_ACL, which records the ports a control-plane ACL binding added
+# to ACL_TABLE. Only translib writes it.
+SONICYANG_IMPORTS += sonic-control-plane-acl.yang
 
 # BGP global OC mapping uses CONFIG_DB:BGP_GLOBALS|<vrf>.
 # Import BGP and routing-policy SONiC YANGs so CVL schema contains
